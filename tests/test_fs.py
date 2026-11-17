@@ -230,3 +230,44 @@ def test_a_walk_gives_up_when_the_selection_moves(tmp_path):
     assert totals.complete is False
     assert totals.files < 600
     assert str(tmp_path) not in fs._totals
+
+
+def test_snapshot_round_trip_serves_unchanged_folder_without_listing(
+        tmp_path, monkeypatch):
+    folder = tmp_path / "lib"
+    folder.mkdir()
+    build(folder)
+    fs.list_dir(folder)
+    snap = tmp_path / "listings.json"
+    fs.save_snapshot(snap)
+    fs.clear_cache()
+    fs.load_snapshot(snap)
+
+    def no_listing(path):
+        raise AssertionError("scandir called for an unchanged folder")
+    monkeypatch.setattr(fs.os, "scandir", no_listing)
+    assert [e.name for e in fs.list_dir(folder)] == ["a_file.txt", "b_dir", "C_dir"]
+
+
+def test_snapshot_of_changed_folder_is_relisted(tmp_path):
+    folder = tmp_path / "lib"
+    folder.mkdir()
+    build(folder)
+    fs.list_dir(folder)
+    snap = tmp_path / "listings.json"
+    fs.save_snapshot(snap)
+    fs.clear_cache()
+    (folder / "b_dir").rmdir()
+    os.utime(folder, ns=(0, time.time_ns() + 10**9))   # beat mtime granularity
+    fs.load_snapshot(snap)
+    assert [e.name for e in fs.list_dir(folder)] == ["a_file.txt", "C_dir"]
+
+
+def test_broken_snapshot_is_ignored(tmp_path):
+    snap = tmp_path / "listings.json"
+    snap.write_text("{not json")
+    fs.load_snapshot(snap)
+    snap.write_text('{"dirs": {"/x": [1, 2]}}')
+    fs.load_snapshot(snap)
+    fs.load_snapshot(tmp_path / "missing.json")
+    assert fs._cache == {}

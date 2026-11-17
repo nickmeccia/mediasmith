@@ -202,6 +202,15 @@ Consequences that follow from the model (don't break them):
      never touches the filesystem. A descent onto the row already shown
      therefore costs nothing — that duplicate synchronous read was the
      "<1s delay entering details view" Nick complained of.
+   - listings outlive the process and are fetched AHEAD (2026-11-16):
+     `fs.save_snapshot`/`load_snapshot` persist the cache (still
+     signature-verified on use, so never stale), and prefetch.py lists
+     two folder levels below the resting cursor, stopping after 2 min
+     with no keypress. Every share reader takes a priority turn
+     (`fs.claim`/`fs.turn`: tree → crawl level 1 → size walk → crawl
+     level 2) and `list_dir` is single-flight. Measured: a cold
+     3,029-entry listing is 14–22s over SMB, and names-only `listdir`
+     is no faster, so the cost is upstream of how we ask.
 
 5. **Every color lives in `mediasmith/theme.py`** (Nick's palette,
    todo-4, four states since 2026-10-30: focusable / triggerable /

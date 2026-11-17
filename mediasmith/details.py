@@ -540,6 +540,13 @@ def human_size(n: float) -> str:
         n /= 1024
 
 
+def human_duration(seconds: float) -> str:
+    """A length as H:MM:SS, or M:SS under an hour — never a leading zero."""
+    minutes, secs = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+
 def audio_info_label(filetypes: tuple[str, ...], bitrates: tuple[int, int],
                      length_seconds: float, size: int) -> str:
     """The audio info line: type · bitrate · length · size.
@@ -556,7 +563,7 @@ def audio_info_label(filetypes: tuple[str, ...], bitrates: tuple[int, int],
     else:
         rate = f"{round(high / 1000)} kbps"
     return " · ".join(part for part in
-                      ("/".join(filetypes), rate, f"{length_seconds:.0f}s",
+                      ("/".join(filetypes), rate, human_duration(length_seconds),
                        human_size(size)) if part)
 
 
@@ -591,8 +598,8 @@ def render_shrink(plan) -> str:
         lines.append(f"  {tall}px tall, near enough to {plan.height} — "
                      f"[dim]re-encoded, not resampled[/]")
     lines += ["",
-              "  [dim]Pages are REPLACED. A page that would grow is left"
-              " alone.[/]", ""]
+              "  [dim]Pages are REPLACED, every one as JPEG at the same"
+              " size — even a page that grows.[/]", ""]
     for page in plan.pages[:8]:
         lines.append(f"    {_mk(page.path.name)}  "
                      f"[dim]{page.width}×{page.height}, "
@@ -4088,9 +4095,9 @@ class DetailsView(VerticalScroll, can_focus=True):
         if plan.empty:
             self.job("shrink", "shrink", "no images here", done=True)
             return
-        if plan.saved <= 0:
+        if plan.done:
             self.job("shrink", "shrink",
-                     "already as small as this would make it", done=True)
+                     "every page is already shrunk", done=True)
             return
         self._shrink_plan = plan
         self.job_dismiss("shrink")          # the preview is the answer
@@ -4116,11 +4123,12 @@ class DetailsView(VerticalScroll, can_focus=True):
                 self.app.call_from_thread(
                     self.job, "shrink", "shrink",
                     f"page {done + kept + failed} of {total}…")
-        saved = max(0, before - after)
+        saved = before - after
         parts = [f"{done} page{'s' if done != 1 else ''}",
-                 f"{human_size(saved)} saved"]
+                 f"{human_size(saved)} saved" if saved >= 0
+                 else f"{human_size(-saved)} larger"]
         if kept:
-            parts.append(f"{kept} already small")
+            parts.append(f"{kept} already shrunk")
         if failed:
             parts.append(f"{failed} failed")
         self.app.call_from_thread(self.job, "shrink", "shrink",

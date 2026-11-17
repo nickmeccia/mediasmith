@@ -28,14 +28,21 @@ Output is JPEG whatever went in: Synology's DS File is how Nick reads
 these off the NAS, and WebP support across Synology's iOS apps is
 unreliable and undocumented (checked 2026-10-31).
 
-Nothing is written until a page comes out SMALLER. A page that would
-grow is left exactly as it was.
+**One book, one encoding.** Every page comes out as a JPEG at the same
+quality and the same height cap, even a page that grows in the process
+(Nick, 2026-11-10): a WebP book that keeps the pages that were already
+small comes back half WebP, half JPEG, at two heights, which is messier
+than what went in. The only page left alone is one that ALREADY matches
+the output — a JPEG with this encoder's quantization tables, 4:2:0, no
+taller than the cap — so shrinking a book twice does not re-encode it
+twice.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
@@ -78,6 +85,7 @@ class Page:
     before: int                     # bytes on disk
     width: int
     height: int
+    encoded: bool = False           # already a JPEG at this module's settings
 
     @property
     def after_size(self) -> tuple[int, int]:
@@ -131,8 +139,20 @@ class ShrinkPlan:
 
     @property
     def resizes(self) -> bool:
-        """Whether any page is far enough over the cap to resample."""
+        """Whether any page is far enough over the cap to resample. The
+        call is made for the whole book: once one page is resampled,
+        every page over the cap is, so no two come out at different
+        heights."""
         return would_resize(self.tallest, self.height)
+
+    def settled(self, page: Page) -> bool:
+        """Whether ``page`` already is what shrinking would make it."""
+        return page.encoded and (not self.resizes or page.height <= self.height)
+
+    @property
+    def done(self) -> bool:
+        """Every page already matches: there is nothing to do."""
+        return all(self.settled(page) for page in self.pages)
 
 
 @dataclass(frozen=True)
@@ -144,10 +164,9 @@ class Shrunk:
 
 @dataclass(frozen=True)
 class Kept:
-    """A page left alone: re-encoding it would not have helped."""
+    """A page left alone: it already matches the output."""
     path: Path
     before: int
-    would_be: int
 
 
 @dataclass(frozen=True)
@@ -196,13 +215,40 @@ def probe(root: Path) -> bool:
     return images >= 3
 
 
-def _measure(path: Path) -> Page | None:
+@lru_cache(maxsize=None)
+def _tables(quality: int) -> tuple:
+    """The quantization tables this module writes at ``quality``."""
+    import io
+    from PIL import Image
+    with Image.open(io.BytesIO(_encode(Image.new("RGB", (16, 16)),
+                                       quality))) as image:
+        return _quantization(image)
+
+
+def _quantization(image) -> tuple:
+    return tuple((key, tuple(table))
+                 for key, table in sorted(image.quantization.items()))
+
+
+def _encoded(image, quality: int) -> bool:
+    """Whether an open image is a JPEG this module wrote at ``quality``:
+    the same tables and 4:2:0. Read from the header — no decode."""
+    from PIL import JpegImagePlugin
+    if image.format != "JPEG" or image.mode not in ("RGB", "L"):
+        return False
+    if image.mode == "RGB" and JpegImagePlugin.get_sampling(image) != SUBSAMPLING:
+        return False
+    return _quantization(image) == _tables(quality)
+
+
+def _measure(path: Path, quality: int = QUALITY) -> Page | None:
     from PIL import Image
     try:
         with Image.open(path) as image:
             width, height = image.size
+            encoded = _encoded(image, quality)
         return Page(path=path, before=path.stat().st_size,
-                    width=width, height=height)
+                    width=width, height=height, encoded=encoded)
     except Exception:
         return None
 
@@ -217,12 +263,14 @@ def _encode(image, quality: int) -> bytes:
     return buffer.getvalue()
 
 
-def _shrunk_bytes(path: Path, height: int, quality: int) -> bytes:
-    """The page as it would be written. Never upscales."""
+def _shrunk_bytes(path: Path, height: int, quality: int,
+                  resize: bool = True) -> bytes:
+    """The page as it would be written: capped at ``height`` when the
+    book is being resized at all. Never upscales."""
     from PIL import Image
     with Image.open(path) as image:
         image.load()
-        if would_resize(image.height, height):
+        if resize and image.height > height:
             width = max(1, round(image.width * height / image.height))
             image = image.resize((width, height), Image.LANCZOS)
         return _encode(image, quality)
@@ -244,28 +292,34 @@ def build_plan(paths, height: int = HEIGHT, quality: int = QUALITY,
             files.extend(iter_pages(path))
         elif path.suffix.lower() in SUFFIXES:
             files.append(path)
-    pages = tuple(page for page in (_measure(f) for f in sorted(set(files)))
+    pages = tuple(page for page in (_measure(f, quality)
+                                    for f in sorted(set(files)))
                   if page is not None)
     if not pages:
         return ShrinkPlan(root=root, pages=(), height=height, quality=quality)
 
     # the sample: first, middle and last, so a cover and an interior
     # page both count toward the ratio
+    plan = ShrinkPlan(root=root, pages=pages, height=height,
+                      quality=quality)
     picks = sorted({0, len(pages) // 2, len(pages) - 1})[:max(1, sample)]
     before = after = 0
     taken = 0
     for index in picks:
         page = pages[index]
-        try:
-            data = _shrunk_bytes(page.path, height, quality)
-        except Exception:
-            continue
+        if plan.settled(page):
+            size = page.before                  # left as it is
+        else:
+            try:
+                size = len(_shrunk_bytes(page.path, height, quality,
+                                         plan.resizes))
+            except Exception:
+                continue
         before += page.before
-        after += min(len(data), page.before)    # a page that grows is kept
+        after += size                           # a page may grow
         taken += 1
-    return ShrinkPlan(root=root, pages=pages, height=height,
-                      quality=quality, sampled=taken,
-                      sample_before=before, sample_after=after)
+    return replace(plan, sampled=taken, sample_before=before,
+                   sample_after=after)
 
 
 def apply(plan: ShrinkPlan) -> Iterator[Shrunk | Kept | Failed]:
@@ -274,19 +328,25 @@ def apply(plan: ShrinkPlan) -> Iterator[Shrunk | Kept | Failed]:
     A generator so the caller can report progress and stop; thread-only.
     Each page is written to a temporary file beside itself and renamed
     over the original, so an interrupted run leaves whole pages, never
-    half of one. A page that would grow is left untouched — including
-    its name, which is what the reader sorts by.
+    half of one. Every page is rewritten, even one that grows; only a
+    page that already matches the output is left untouched.
     """
     for page in plan.pages:
+        if plan.settled(page):
+            yield Kept(page.path, page.before)
+            continue
+        target = page.path.with_suffix(".jpg")
+        if target != page.path and target.exists():
+            # p1.webp beside a p1.jpg: two pages, never one clobbering
+            # the other
+            yield Failed(page.path, f"{target.name} already exists")
+            continue
         try:
-            data = _shrunk_bytes(page.path, plan.height, plan.quality)
+            data = _shrunk_bytes(page.path, plan.height, plan.quality,
+                                 plan.resizes)
         except Exception as error:
             yield Failed(page.path, str(error))
             continue
-        if len(data) >= page.before:
-            yield Kept(page.path, page.before, len(data))
-            continue
-        target = page.path.with_suffix(".jpg")
         temporary = page.path.with_name(page.path.name + ".shrinking")
         try:
             temporary.write_bytes(data)

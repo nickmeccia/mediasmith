@@ -28,11 +28,22 @@ def test_audio_filetype_and_bitrate(media_tree):
 def test_audio_info_label_formats_type_and_bitrate():
     from mediasmith.details import audio_info_label
     assert audio_info_label(("mp3",), (320000, 320000), 238, 9_650_000) == (
-        "mp3 · 320 kbps · 238s · 9.2 MB")
+        "mp3 · 320 kbps · 3:58 · 9.2 MB")
     # a VBR selection shows the range; unknown bitrates drop out entirely
     assert audio_info_label(("flac", "mp3"), (192000, 320000), 60, 1024) == (
-        "flac/mp3 · 192–320 kbps · 60s · 1.0 KB")
-    assert audio_info_label((), (0, 0), 60, 1024) == "60s · 1.0 KB"
+        "flac/mp3 · 192–320 kbps · 1:00 · 1.0 KB")
+    assert audio_info_label((), (0, 0), 60, 1024) == "1:00 · 1.0 KB"
+
+
+def test_human_duration_drops_leading_zeros():
+    from mediasmith.details import human_duration
+    assert human_duration(1082) == "18:02"
+    assert human_duration(4082) == "1:08:02"
+    assert human_duration(224) == "3:44"
+    assert human_duration(32) == "0:32"
+    assert human_duration(0) == "0:00"
+    assert human_duration(59.6) == "1:00"
+    assert human_duration(36000) == "10:00:00"
 
 
 def test_bulk_audio_bitrate_range(media_tree):

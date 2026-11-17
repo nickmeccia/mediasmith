@@ -1772,3 +1772,66 @@ like every other product.
 Mockups welcome. Things I would ask about first: whether the edges
 should be pixels or percentages, whether ⇧ should be 25 or 10, and
 whether the ratio list is the right one.
+
+## Session 23 (2026-11-10, Opus) — Shrink: one book, one encoding
+
+Your two gripes from the Metal Hurlant run turned out to have one cause:
+the "a page that would grow is left alone" rule. WebP compresses better
+than JPEG, so 155 of the 274 WebP pages would have grown as JPEG and were
+skipped. They kept their WebP name AND their 3165 px height. The 119
+pages that did convert had their WebP deleted, as promised.
+
+- [ ] **Every page is rewritten**, as JPEG at q85 4:2:0, even one that
+      grows. Measured on the backup: the whole book goes 298 MB →
+      ~265 MB (89%), and about half the pages grow on their own.
+- [ ] **One height per book.** Once any page is far enough over the cap
+      to be resampled, every page over the cap is resampled, including
+      the ones inside the 5% tolerance (and spreads, by height). A book
+      whose tallest page is within 5% is still only re-encoded. Pages
+      SHORTER than the cap are never upscaled, so a book that mixes
+      3165 px and 2800 px pages still comes out at two heights.
+- [ ] **Shrinking twice is a no-op.** A page that is already a JPEG with
+      this encoder's quantization tables, 4:2:0, and within the cap is
+      left alone ("N already shrunk"). That is what makes it safe to
+      re-run Shrink on your half-processed folder: tested on a scratch
+      copy, it converts the 155 WebPs and leaves the 119 JPEGs alone,
+      giving 274 JPEGs, all 3000 px.
+- [ ] **No clobbering on rename.** `p1.webp` next to an existing `p1.jpg`
+      is reported as failed rather than overwriting the jpg.
+
+## Session 24 (2026-11-16, Opus) — Folder listings survive a restart
+
+Measured: a cold listing of Music Library (3,029 entries) is 13.6s over
+SMB, a second one is 7ms, and its `stat` is ~0ms. The in-process cache
+was already keyed by the folder's mtime, so it is now saved to
+`~/.cache/mediasmith/listings.json` at quit and loaded at launch (fs rule
+4). Each saved listing is checked against a fresh `stat` before use, so
+a changed or deleted folder is re-listed exactly as before. Nothing
+stale is ever shown.
+
+- [ ] **Second launch is instant** for folders you visited last time
+      and that haven't changed: open Music Library, quit, relaunch, and
+      open it again.
+- [ ] **A changed folder still updates.** Add a file to a folder from
+      Finder between sessions; the next launch shows it.
+- [ ] Saved only on a clean quit (`^q`). A crash or a killed terminal
+      keeps the previous snapshot.
+
+Same session, round two — **folders listed ahead of the cursor**
+(prefetch.py), plus the tree's listings now go before the details pane.
+
+- [ ] **Rest on a folder and its folders load behind the scenes:** the
+      folder itself, then its subfolders (in tree order), then theirs.
+      Two levels, then it stops. Moving the cursor restarts it from the
+      new row (after 150ms, so arrowing down a column doesn't restart it per row).
+      Measured: two levels below AUDIO/Inbox is 164 folders in 53s.
+- [ ] **It stops after 2 minutes with no keypress** and picks up on the next key,
+      so a mediasmith left open doesn't keep the disks busy.
+- [ ] **The tree's listing goes first.** Order of turns on the NAS:
+      the tree's own listing → the crawl's first level → the details
+      pane's size walk → the crawl's second level. The size walk's 8s
+      budget doesn't count time spent waiting. Expect "Size" to fill in
+      later than before on a folder with many subfolders.
+- [ ] **One listing per folder.** The tree, the details pane's counts,
+      and the crawl asking for the same folder at once share one read
+      instead of three.

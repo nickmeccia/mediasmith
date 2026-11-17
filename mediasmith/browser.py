@@ -26,7 +26,7 @@ from textual.content import Content
 from textual.widgets import DirectoryTree, Input, Label
 from textual.worker import get_current_worker
 
-from . import actions, adapters, fs, text
+from . import actions, adapters, fs, prefetch, text
 from .details import DEBOUNCE_SECONDS, WORD_BINDINGS, DetailsView
 
 TYPE_SEARCH_SECONDS = 1.0   # Finder-style: pause this long and the buffer resets
@@ -1252,7 +1252,11 @@ class LibraryTree(DirectoryTree):
             return
         self._clear_selection()
         if ev.node.data is not None and not self.has_class("-editing"):
-            self.post_message(self.Selected(Path(ev.node.data.path)))
+            path = Path(ev.node.data.path)
+            self.post_message(self.Selected(path))
+            # list what is below the cursor before → asks (prefetch.py);
+            # allow_expand is the listing's own is_dir — no stat here
+            prefetch.aim(path if ev.node.allow_expand else path.parent)
 
 
 class TreeView(Vertical):

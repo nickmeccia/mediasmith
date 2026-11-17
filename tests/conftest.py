@@ -17,3 +17,4 @@ def _config_home(tmp_path, monkeypatch):
     test's result would depend on them.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))

@@ -93,6 +93,8 @@ def attempt(seed: int, seconds: float, scratch: Path, media: Path,
         # the child READS prefs at startup and WRITES them on ^. — into
         # its own scratch, never Nick's real ~/.config (todo-6)
         os.environ["XDG_CONFIG_HOME"] = str(scratch / "config")
+        # …and the listing snapshot it saves at quit (fs rule 4)
+        os.environ["XDG_CACHE_HOME"] = str(scratch / "cache")
         argv = _jail_argv([sys.executable, "-m", "mediasmith", str(media)],
                           scratch)
         os.execvp(argv[0], argv)

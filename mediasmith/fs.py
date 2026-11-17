@@ -23,20 +23,46 @@ Third rule, added 2026-08-22 after Nick froze the app navigating to
    (``alist_dir``, ``acached_children``, ``ais_dir``, ``anode_type``) are the
    async front door: every widget on the event loop uses those, and the
    plain functions are for thread workers only.
+
+Fourth rule, added 2026-11-16 after measuring a cold listing of the
+3,029-entry Music Library at 13.6s (warm: 7ms; its ``stat``: ~0ms):
+
+4. **The listing cache outlives the process.** ``save_snapshot`` writes
+   it to local disk at quit and ``load_snapshot`` reads it back at
+   launch. Nothing about rule 2 changes: every saved listing is still
+   checked against its directory's signature before it is used, so an
+   unchanged folder costs one ``stat`` on the next launch and a changed
+   or deleted one is re-listed (or fails) exactly as a cache miss would.
+   The snapshot is never shown unverified.
+
+Fifth rule, same day — **the tree's listings go first.** Every reader of
+the share takes a turn by priority (``FOREGROUND`` < ``NEAR`` < ``TOTALS``
+< ``DEEP``): a background reader holds a ``claim`` on its level for as
+long as it has work, and waits its ``turn`` before each directory while
+any higher level holds one. Two readers of the same directory share one
+listing (``list_dir`` is single-flight), so the details pane counting a
+folder never doubles the tree's wait to open it. The prefetcher
+(prefetch.py) is NEAR and DEEP; ``tree_totals`` is TOTALS.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
 _cache: dict[str, tuple[tuple[int, int, int], tuple["Entry", ...]]] = {}
 _totals: dict[str, tuple[tuple[int, int, int], "Totals"]] = {}
+
+SNAPSHOT_LIMIT = 20000
+"""Directories kept in the saved snapshot — the most recently used."""
 
 _digit_runs = re.compile(r"(\d+)")
 
@@ -58,6 +84,42 @@ class Entry:
     is_dir: bool
 
 
+FOREGROUND, NEAR, TOTALS, DEEP = range(4)
+"""Reader priorities, most urgent first (rule 5)."""
+
+_turns = threading.Condition()
+_claims = [0, 0, 0, 0]
+_inflight: dict[str, threading.Event] = {}
+
+
+@contextmanager
+def claim(level: int):
+    """Hold ``level`` for the duration: every lower-priority reader waits."""
+    with _turns:
+        _claims[level] += 1
+    try:
+        yield
+    finally:
+        with _turns:
+            _claims[level] -= 1
+            _turns.notify_all()
+
+
+def turn(level: int, should_stop=None, poll: float = 0.1) -> float:
+    """Wait until no MORE urgent level holds a claim; seconds waited.
+
+    Returns early (still counting) once ``should_stop()`` is true, so a
+    reader whose reason to run has gone away is never parked forever.
+    """
+    start = time.monotonic()
+    with _turns:
+        while any(_claims[:level]):
+            if should_stop is not None and should_stop():
+                break
+            _turns.wait(poll)
+    return time.monotonic() - start
+
+
 def clear_cache() -> None:
     _cache.clear()
     _totals.clear()
@@ -69,13 +131,41 @@ def _signature(path: Path) -> tuple[int, int, int]:
     return (st.st_mtime_ns, st.st_ino, st.st_nlink)
 
 
-def list_dir(path: Path | str) -> tuple[Entry, ...]:
-    """Entries of ``path`` in ``sort_key`` order. Raises OSError."""
-    path = Path(path)
-    sig = _signature(path)
+def list_dir(path: Path | str, level: int = FOREGROUND) -> tuple[Entry, ...]:
+    """Entries of ``path`` in ``sort_key`` order. Raises OSError.
+
+    ``level`` is the caller's priority (rule 5). A background caller
+    should already be holding a ``claim`` and have waited its ``turn``;
+    a foreground one claims here, so background readers yield to it.
+    """
+    if level != FOREGROUND:
+        return _list_dir(Path(path))
+    with claim(FOREGROUND):
+        return _list_dir(Path(path))
+
+
+def _list_dir(path: Path) -> tuple[Entry, ...]:
     key = str(path)
+    while True:             # single-flight: one scandir per directory
+        with _turns:
+            running = _inflight.get(key)
+            if running is None:
+                mine = _inflight[key] = threading.Event()
+                break
+        running.wait()      # then re-check: its answer is usually cached
+    try:
+        return _read_listing(path, key)
+    finally:
+        with _turns:
+            del _inflight[key]
+        mine.set()
+
+
+def _read_listing(path: Path, key: str) -> tuple[Entry, ...]:
+    sig = _signature(path)
     hit = _cache.get(key)
     if hit is not None and hit[0] == sig:
+        _cache[key] = _cache.pop(key, hit)   # most recently used last
         return hit[1]
 
     entries: list[Entry] = []
@@ -89,6 +179,50 @@ def list_dir(path: Path | str) -> tuple[Entry, ...]:
     result = tuple(entries)
     _cache[key] = (sig, result)
     return result
+
+
+def snapshot_path() -> Path:
+    """Where the saved listings live — local disk, XDG if asked."""
+    base = os.environ.get("XDG_CACHE_HOME")
+    root = Path(base) if base else Path.home() / ".cache"
+    return root / "mediasmith" / "listings.json"
+
+
+def load_snapshot(path: Path | None = None) -> None:
+    """Seed the listing cache from the last session (rule 4).
+
+    Anything unreadable leaves the cache as it was: a missing or broken
+    snapshot costs a cold listing, never an error.
+    """
+    path = path or snapshot_path()
+    try:
+        stored = json.loads(path.read_text())
+        dirs = stored["dirs"]
+        loaded = {key: (tuple(sig), tuple(Entry(name, bool(is_dir))
+                                          for name, is_dir in entries))
+                  for key, (sig, entries) in dirs.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    for key, value in loaded.items():
+        _cache.setdefault(key, value)
+
+
+def save_snapshot(path: Path | None = None) -> None:
+    """Write the listing cache to local disk (rule 4). Thread-only.
+
+    Through a temporary file and a rename, like prefs; failure is silent.
+    """
+    path = path or snapshot_path()
+    recent = list(dict(_cache).items())[-SNAPSHOT_LIMIT:]
+    dirs = {key: [list(sig), [[e.name, int(e.is_dir)] for e in entries]]
+            for key, (sig, entries) in recent}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.new")
+        temporary.write_text(json.dumps({"version": 1, "dirs": dirs}))
+        temporary.replace(path)
+    except OSError:
+        pass
 
 
 class CachedPath(Path):
@@ -212,6 +346,11 @@ def tree_totals(path: Path | str,
     if hit is not None and hit[0] == sig:
         return hit[1]
 
+    with claim(TOTALS):
+        return _walk_totals(path, key, sig, budget, should_stop)
+
+
+def _walk_totals(path, key, sig, budget, should_stop) -> Totals:
     deadline = time.monotonic() + budget
     files = total = seen = 0
     complete = True
@@ -223,6 +362,9 @@ def tree_totals(path: Path | str,
 
     while stack and complete:
         current = stack.pop()
+        # the tree's listings go first (rule 5); time spent waiting for
+        # them is not time spent walking, so it does not eat the budget
+        deadline += turn(TOTALS, should_stop)
         if out_of_road():           # …between directories, and every
             complete = False        # _CLOCK_EVERY entries within one
             break

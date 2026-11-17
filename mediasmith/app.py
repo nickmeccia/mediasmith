@@ -16,7 +16,7 @@ from textual.containers import Horizontal
 from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.widgets import Input
 
-from . import actions, prefs, strip, update
+from . import actions, fs, prefetch, prefs, strip, update
 from .browser import LibraryTree, PathInput, TreeView
 from .details import DetailsView
 from .strip import CommandStrip
@@ -608,6 +608,7 @@ class MediasmithApp(App):
     minute of writes; past this the extras are dropped."""
 
     def on_key(self, event: events.Key) -> None:
+        prefetch.touch()                        # someone is here: keep crawling
         if len(self.screen_stack) > 1:          # a modal owns the keys
             return
         details = self.query_one(DetailsView)
@@ -838,8 +839,11 @@ def main() -> None:
                         choices=["auto", "halfcell", "unicode", "off"],
                         help="image renderer (auto = best protocol)")
     args = parser.parse_args()
+    fs.load_snapshot()      # last session's listings, verified on use
+    prefetch.enable()       # list below the cursor ahead of → (prefetch.py)
     try:
         MediasmithApp(start_directory(args.start_dir), images=args.images).run()
+        fs.save_snapshot()
     except Exception:
         import traceback
         log = Path(__file__).resolve().parent.parent / "crash.log"
