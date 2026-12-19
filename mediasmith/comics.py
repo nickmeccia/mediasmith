@@ -46,6 +46,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
+from . import fs
+
 __all__ = ["HEIGHT", "QUALITY", "SUFFIXES", "Page", "ShrinkPlan",
            "Shrunk", "Kept", "Failed", "probe", "iter_pages", "build_plan",
            "apply"]
@@ -179,12 +181,12 @@ def iter_pages(root: Path) -> Iterator[Path]:
     """The images in ``root``, in reading order. One level only: a comic
     folder is a flat run of pages."""
     try:
-        entries = sorted(root.iterdir())
+        entries = fs.list_dir(root)     # fs rule 7: the cached listing
     except OSError:
         return
-    for entry in entries:
-        if entry.is_file() and entry.suffix.lower() in SUFFIXES:
-            yield entry
+    for name in sorted(e.name for e in entries if not e.is_dir):
+        if Path(name).suffix.lower() in SUFFIXES:
+            yield root / name
 
 
 OTHER_MEDIA = {".mp3", ".flac", ".m4a", ".opus", ".wav", ".aac", ".ogg",
@@ -201,13 +203,15 @@ def probe(root: Path) -> bool:
     """
     images = 0
     try:
-        entries = list(root.iterdir())
+        # the cached listing, behind the tree: not one stat per entry
+        # (fs rule 1 — 3,031 round trips on the Music Library)
+        entries = fs.list_dir_behind(root, fs.DETAILS)
     except OSError:
         return False
     for entry in entries:
-        if not entry.is_file():
+        if entry.is_dir:
             continue
-        suffix = entry.suffix.lower()
+        suffix = Path(entry.name).suffix.lower()
         if suffix in SUFFIXES:
             images += 1
         elif suffix in OTHER_MEDIA:

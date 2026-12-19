@@ -271,3 +271,50 @@ def test_broken_snapshot_is_ignored(tmp_path):
     fs.load_snapshot(snap)
     fs.load_snapshot(tmp_path / "missing.json")
     assert fs._cache == {}
+
+
+# -- rule 7: nothing lists the share around fs (2026-11-29) --------------------
+
+import re
+from pathlib import Path as _Path
+
+_LISTERS = re.compile(
+    r"os\.scandir\(|os\.listdir\(|os\.walk\(|\.iterdir\(\)|\.r?glob\(")
+
+
+def test_nothing_lists_the_share_around_fs():
+    """Every folder listing goes through fs.list_dir / list_dir_behind /
+    walk — cached, single-flight, and behind the tree. Six pane probes
+    that each listed the Music Library themselves are what kept the tree
+    waiting 13s after the priority rules were in (Nick, 2026-11-29)."""
+    package = _Path(fs.__file__).parent
+    offenders = []
+    for source in sorted(package.glob("*.py")):
+        if source.name == "fs.py":
+            continue
+        for number, line in enumerate(source.read_text().splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if _LISTERS.search(code):
+                offenders.append(f"{source.name}:{number}: {line.strip()}")
+    assert offenders == [], "list through fs instead:\n" + "\n".join(offenders)
+
+
+def test_walk_skips_hidden_and_linked_folders(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / "a" / "loop").symlink_to(tmp_path)
+    (tmp_path / "a" / "f.txt").write_text("x")
+    walked = [str(folder.relative_to(tmp_path)) for folder, _ in fs.walk(tmp_path)]
+    assert walked == [".", "a", "a/b"]
+
+
+def test_snapshot_reads_the_old_two_field_entries(tmp_path):
+    import json
+    snap = tmp_path / "listings.json"
+    snap.write_text(json.dumps({"version": 1, "dirs": {
+        "/x": [[1, 2, 3], [["song.mp3", 0], ["Album", 1]]]}}))
+    fs.clear_cache()
+    fs.load_snapshot(snap)
+    assert fs._cache["/x"][1] == (fs.Entry("song.mp3", False),
+                                  fs.Entry("Album", True))
+    fs.clear_cache()

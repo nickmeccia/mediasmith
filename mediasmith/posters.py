@@ -218,7 +218,7 @@ def image_only_folder(folder: Path) -> bool:
     the shape that identifies a poster folder under a title that isn't
     the video's filename. Empty or mixed folders say no."""
     try:
-        entries = fs.list_dir(folder)
+        entries = fs.list_dir_behind(folder, fs.DETAILS)
     except OSError:
         return False
     images = 0
@@ -235,7 +235,7 @@ def image_only_folder(folder: Path) -> bool:
 
 def _first_image(folder: Path) -> Path | None:
     try:
-        entries = fs.list_dir(folder)
+        entries = fs.list_dir_behind(folder, fs.DETAILS)
     except OSError:
         return None
     return next((folder / e.name for e in entries
@@ -260,7 +260,7 @@ def find_poster(video: Path) -> Path | None:
     """
     parent = video.parent
     try:
-        entries = fs.list_dir(parent)
+        entries = fs.list_dir_behind(parent, fs.DETAILS)
     except OSError:
         return None
     stem = video.stem.lower()

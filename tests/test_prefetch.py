@@ -1,5 +1,6 @@
 import threading
 import time
+from unittest import mock
 
 import pytest
 
@@ -131,3 +132,90 @@ def test_totals_budget_does_not_count_waiting(tmp_path):
         time.sleep(0.6)             # longer than the whole budget
     t.join(5)
     assert result["totals"].complete and result["totals"].files == 1
+
+
+# -- rule 6: a turn between ENTRIES (2026-11-28) -------------------------------
+
+
+def _big_folder(root, n=40):
+    root.mkdir(parents=True)
+    for i in range(n):
+        (root / f"f{i:02}").write_text("x")
+    return root
+
+
+def test_background_listing_steps_aside_mid_directory(tmp_path):
+    """A NEAR listing already inside a folder stops fetching entries the
+    moment the tree claims the share, and finishes after it lets go."""
+    root = _big_folder(tmp_path / "big")
+    started, finished = threading.Event(), threading.Event()
+    real = fs._yield_to_urgent
+
+    def mark(key):
+        started.set()
+        real(key)
+    fs_claim = fs.claim(fs.FOREGROUND)
+    with mock.patch.object(fs, "_yield_to_urgent", mark):
+        fs_claim.__enter__()
+        t = threading.Thread(target=lambda: (
+            fs.list_dir(root, level=fs.NEAR), finished.set()))
+        t.start()
+        assert started.wait(2)
+        assert not finished.wait(0.3)       # paused while the tree reads
+        fs_claim.__exit__(None, None, None)
+        assert finished.wait(2)             # and resumed once it let go
+    t.join(2)
+    assert len(fs.list_dir(root)) == 40
+
+
+def test_the_tree_waiting_on_a_paused_listing_promotes_it(tmp_path):
+    """Single-flight + stepping aside could deadlock: the tree waits on
+    the background listing of the SAME folder, which waits on the tree's
+    claim. Waiting on it promotes it instead."""
+    root = _big_folder(tmp_path / "big")
+    gate = threading.Event()
+    real = fs._yield_to_urgent
+
+    def slow_first(key):
+        gate.wait(2)                        # hold the listing open
+        real(key)
+    with mock.patch.object(fs, "_yield_to_urgent", slow_first):
+        bg = threading.Thread(target=lambda: fs.list_dir(root, level=fs.DEEP))
+        bg.start()
+        time.sleep(0.1)                     # the DEEP listing is in flight
+        result = {}
+        fg = threading.Thread(target=lambda: result.update(
+            entries=fs.list_dir(root)))      # the tree: FOREGROUND, same dir
+        fg.start()
+        time.sleep(0.1)
+        gate.set()
+        fg.join(3)
+        bg.join(3)
+    assert not fg.is_alive() and len(result["entries"]) == 40
+
+
+def test_totals_walk_waits_for_the_tree(tmp_path):
+    root = _big_folder(tmp_path / "big")
+    result = {}
+    with fs.claim(fs.FOREGROUND):
+        t = threading.Thread(target=lambda: result.update(
+            totals=fs.tree_totals(root, budget=5)))
+        t.start()
+        time.sleep(0.3)
+        assert "totals" not in result       # parked at the first entry
+    t.join(5)
+    assert result["totals"].files == 40
+
+
+def test_details_reads_folders_behind_the_tree(tmp_path):
+    from mediasmith import adapters
+    root = _big_folder(tmp_path / "big")
+    result = {}
+    with fs.claim(fs.FOREGROUND):
+        t = threading.Thread(target=lambda: result.update(
+            d=adapters.read_details(root)))
+        t.start()
+        time.sleep(0.3)
+        assert "d" not in result
+    t.join(5)
+    assert sum(result["d"].counts.values()) == 40

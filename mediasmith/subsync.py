@@ -37,7 +37,6 @@ see tests/test_subsync.py.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -46,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Union
 
-from . import container, kinds
+from . import container, fs, kinds
 
 VIDEO_EXTENSIONS = kinds.VIDEO_EXTENSIONS
 SUBTITLE_EXTENSIONS = kinds.SUBTITLE_SUFFIXES
@@ -207,11 +206,10 @@ def find_videos(target: Path) -> list[Path]:
     if target.is_file():
         return [target] if target.suffix.lower() in VIDEO_EXTENSIONS else []
     videos = []
-    for root, dirs, files in os.walk(target):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
-        for f in sorted(files):
-            if Path(f).suffix.lower() in VIDEO_EXTENSIONS:
-                videos.append(Path(root) / f)
+    for root, entries in fs.walk(target):   # fs rule 7: the cached listing
+        for name in sorted(e.name for e in entries if not e.is_dir):
+            if Path(name).suffix.lower() in VIDEO_EXTENSIONS:
+                videos.append(root / name)
     return videos
 
 

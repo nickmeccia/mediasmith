@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from mediasmith import folderize
+from mediasmith import folderize, fs
 from tests.mediafactory import make_mp3
 
 
@@ -131,10 +131,18 @@ def test_iter_audio_skips_unstattable_entries(tmp_path, monkeypatch):
         def is_dir(self, follow_symlinks=True):
             raise OSError(9, "Bad file descriptor")
 
-    def scandir_with_bad(path):
-        entries = list(real_scandir(path))
-        return iter([BadEntry()] + entries)
+    class Listing(list):                     # scandir is a context manager
+        def __enter__(self):
+            return iter(self)
 
-    monkeypatch.setattr(folderize.os, "scandir", scandir_with_bad)
+        def __exit__(self, *exc):
+            return False
+
+    def scandir_with_bad(path):
+        with real_scandir(path) as it:
+            return Listing([BadEntry()] + list(it))
+
+    fs.clear_cache()
+    monkeypatch.setattr(fs.os, "scandir", scandir_with_bad)
     names = [p.name for p in folderize.iter_audio(root)]
     assert names == ["good.mp3"]              # bad entry skipped, walk lives

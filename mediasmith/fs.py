@@ -36,13 +36,32 @@ Fourth rule, added 2026-11-16 after measuring a cold listing of the
    The snapshot is never shown unverified.
 
 Fifth rule, same day — **the tree's listings go first.** Every reader of
-the share takes a turn by priority (``FOREGROUND`` < ``NEAR`` < ``TOTALS``
-< ``DEEP``): a background reader holds a ``claim`` on its level for as
-long as it has work, and waits its ``turn`` before each directory while
-any higher level holds one. Two readers of the same directory share one
-listing (``list_dir`` is single-flight), so the details pane counting a
-folder never doubles the tree's wait to open it. The prefetcher
-(prefetch.py) is NEAR and DEEP; ``tree_totals`` is TOTALS.
+the share takes a turn by priority (``FOREGROUND`` < ``DETAILS`` <
+``NEAR`` < ``TOTALS`` < ``DEEP``): a background reader holds a ``claim``
+on its level for as long as it has work, and waits its ``turn`` before
+each directory while any higher level holds one. Two readers of the same
+directory share one listing (``list_dir`` is single-flight), so the
+details pane counting a folder never doubles the tree's wait to open it.
+The prefetcher (prefetch.py) is NEAR and DEEP; ``tree_totals`` is TOTALS;
+the details pane's folder reads are DETAILS.
+
+Sixth rule, 2026-11-28 (Nick: browsing must never wait on details) —
+**a turn is taken between ENTRIES, not only between directories.** A
+cold 3,032-entry listing is 13.4s on the share, and the server answers
+one client's requests largely in turn, so a background reader that has
+already started a big directory used to keep the wire for its whole
+length while the tree waited behind it. Background listings and the size
+walk now stop mid-directory whenever a more urgent level holds a claim,
+and resume once it lets go. A listing someone more urgent is waiting ON
+(single-flight) is promoted to that reader's level instead, so the two
+never wait on each other.
+
+Seventh rule, 2026-11-29 — **nothing outside this module lists a folder
+itself.** Every listing goes through ``list_dir`` / ``list_dir_behind``
+/ ``walk``, so it is cached, single-flight, and takes its turn. Six pane
+probes each re-reading the 3,031-entry Music Library on their own is
+what kept the tree waiting after rules 5 and 6 were in;
+``test_nothing_lists_the_share_around_fs`` keeps it from coming back.
 """
 
 from __future__ import annotations
@@ -82,14 +101,29 @@ def sort_key(name: str) -> tuple:
 class Entry:
     name: str
     is_dir: bool
+    is_link: bool = False
+    """A symlink (DirEntry type info, free). Recursive walks never descend
+    one: a link back up the tree would never finish."""
 
 
-FOREGROUND, NEAR, TOTALS, DEEP = range(4)
+FOREGROUND, DETAILS, NEAR, TOTALS, DEEP = range(5)
 """Reader priorities, most urgent first (rule 5)."""
 
 _turns = threading.Condition()
-_claims = [0, 0, 0, 0]
-_inflight: dict[str, threading.Event] = {}
+_claims = [0, 0, 0, 0, 0]
+
+
+class _Flight:
+    """One directory being listed: who is listing it, at what priority."""
+
+    __slots__ = ("done", "level")
+
+    def __init__(self, level: int) -> None:
+        self.done = threading.Event()
+        self.level = level
+
+
+_inflight: dict[str, _Flight] = {}
 
 
 @contextmanager
@@ -120,6 +154,15 @@ def turn(level: int, should_stop=None, poll: float = 0.1) -> float:
     return time.monotonic() - start
 
 
+def outranked(level: int) -> bool:
+    """True while a MORE urgent level holds a claim (rule 6's hint).
+
+    Read without the lock: it is asked once per entry, and a stale answer
+    costs one entry's worth of waiting, never a wrong result.
+    """
+    return any(_claims[:level])
+
+
 def clear_cache() -> None:
     _cache.clear()
     _totals.clear()
@@ -139,26 +182,69 @@ def list_dir(path: Path | str, level: int = FOREGROUND) -> tuple[Entry, ...]:
     a foreground one claims here, so background readers yield to it.
     """
     if level != FOREGROUND:
-        return _list_dir(Path(path))
+        return _list_dir(Path(path), level)
     with claim(FOREGROUND):
-        return _list_dir(Path(path))
+        return _list_dir(Path(path), level)
 
 
-def _list_dir(path: Path) -> tuple[Entry, ...]:
+@contextmanager
+def behind(level: int, should_stop=None):
+    """Hold ``level`` and wait its ``turn``, for a reader of FILES — tags,
+    covers, headers (rule 5 for everything the pane reads, 2026-11-29).
+    A file read is one short trip, so it waits before, not during."""
+    with claim(level):
+        turn(level, should_stop)
+        yield
+
+
+def list_dir_fresh(path: Path | str) -> tuple[Entry, ...]:
+    """``list_dir`` that never trusts the cache: for the spelling checks
+    in casing.py, where a case-only rename on SMB may leave the folder's
+    mtime — the signature — unchanged. The fresh answer is cached."""
+    _cache.pop(str(Path(path)), None)
+    return list_dir(path)
+
+
+def list_dir_behind(path: Path | str, level: int,
+                    should_stop=None) -> tuple[Entry, ...]:
+    """``list_dir`` for a one-off background reader: claim ``level``,
+    wait its ``turn``, then list. Raises OSError."""
+    with claim(level):
+        turn(level, should_stop)
+        return list_dir(path, level=level)
+
+
+def _list_dir(path: Path, level: int) -> tuple[Entry, ...]:
     key = str(path)
     while True:             # single-flight: one scandir per directory
         with _turns:
             running = _inflight.get(key)
             if running is None:
-                mine = _inflight[key] = threading.Event()
+                mine = _inflight[key] = _Flight(level)
                 break
-        running.wait()      # then re-check: its answer is usually cached
+            if level < running.level:
+                # promote it: a listing paused for OUR claim (rule 6)
+                # would otherwise wait on us while we wait on it
+                running.level = level
+                _turns.notify_all()
+        running.done.wait()  # then re-check: its answer is usually cached
     try:
         return _read_listing(path, key)
     finally:
         with _turns:
             del _inflight[key]
-        mine.set()
+        mine.done.set()
+
+
+def _yield_to_urgent(key: str) -> None:
+    """Rule 6: a background listing steps aside, mid-directory, while a
+    more urgent level holds a claim — unless it has been promoted."""
+    flight = _inflight.get(key)
+    if flight is None or not outranked(flight.level):
+        return
+    with _turns:
+        while outranked(flight.level):
+            _turns.wait(0.1)
 
 
 def _read_listing(path: Path, key: str) -> tuple[Entry, ...]:
@@ -168,14 +254,21 @@ def _read_listing(path: Path, key: str) -> tuple[Entry, ...]:
         _cache[key] = _cache.pop(key, hit)   # most recently used last
         return hit[1]
 
-    entries: list[Entry] = []
+    found: list[os.DirEntry] = []
     with os.scandir(path) as it:
-        for e in sorted(it, key=lambda e: sort_key(e.name)):
-            try:
-                is_dir = e.is_dir()   # DirEntry type info — no stat round trip
-            except OSError:
-                is_dir = False
-            entries.append(Entry(e.name, is_dir))
+        # iterating is what fetches the next batch from the server, so
+        # stopping between entries is what hands the wire over (rule 6)
+        for e in it:
+            _yield_to_urgent(key)
+            found.append(e)
+    entries: list[Entry] = []
+    for e in sorted(found, key=lambda e: sort_key(e.name)):
+        try:
+            is_dir = e.is_dir()   # DirEntry type info — no stat round trip
+            is_link = e.is_symlink()
+        except OSError:
+            is_dir = is_link = False
+        entries.append(Entry(e.name, is_dir, is_link))
     result = tuple(entries)
     _cache[key] = (sig, result)
     return result
@@ -198,8 +291,11 @@ def load_snapshot(path: Path | None = None) -> None:
     try:
         stored = json.loads(path.read_text())
         dirs = stored["dirs"]
-        loaded = {key: (tuple(sig), tuple(Entry(name, bool(is_dir))
-                                          for name, is_dir in entries))
+        # [name, is_dir] before 2026-11-29, [name, is_dir, is_link] since
+        loaded = {key: (tuple(sig), tuple(Entry(e[0], bool(e[1]),
+                                                bool(e[2]) if len(e) > 2
+                                                else False)
+                                          for e in entries))
                   for key, (sig, entries) in dirs.items()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return
@@ -214,7 +310,8 @@ def save_snapshot(path: Path | None = None) -> None:
     """
     path = path or snapshot_path()
     recent = list(dict(_cache).items())[-SNAPSHOT_LIMIT:]
-    dirs = {key: [list(sig), [[e.name, int(e.is_dir)] for e in entries]]
+    dirs = {key: [list(sig), [[e.name, int(e.is_dir), int(e.is_link)]
+                              for e in entries]]
             for key, (sig, entries) in recent}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,6 +320,28 @@ def save_snapshot(path: Path | None = None) -> None:
         temporary.replace(path)
     except OSError:
         pass
+
+
+def walk(root: Path | str, level: int = FOREGROUND):
+    """``os.walk`` over the listing cache: ``(folder, entries)`` top-down,
+    folders in ``sort_key`` order, dot-folders and symlinked folders never
+    entered. An unreadable folder is skipped, never raised. Thread-only.
+
+    The ONLY recursive lister outside this module's own size walk — the
+    test suite fails if a module lists the share any other way (rule 7).
+    """
+    stack = [Path(root)]
+    while stack:
+        folder = stack.pop()
+        try:
+            entries = (list_dir(folder) if level == FOREGROUND
+                       else list_dir_behind(folder, level))
+        except OSError:
+            continue
+        yield folder, entries
+        stack.extend(reversed([folder / e.name for e in entries
+                               if e.is_dir and not e.is_link
+                               and not e.name.startswith(".")]))
 
 
 class CachedPath(Path):
@@ -371,6 +490,8 @@ def _walk_totals(path, key, sig, budget, should_stop) -> Totals:
         try:
             with os.scandir(current) as it:
                 for entry in it:
+                    if outranked(TOTALS):       # rule 6: step aside mid-
+                        deadline += turn(TOTALS, should_stop)  # directory
                     if entry.name.startswith("."):
                         continue
                     seen += 1

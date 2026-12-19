@@ -211,6 +211,32 @@ Consequences that follow from the model (don't break them):
      level 2) and `list_dir` is single-flight. Measured: a cold
      3,029-entry listing is 14–22s over SMB, and names-only `listdir`
      is no faster, so the cost is upstream of how we ask.
+   - **browsing never waits on anything but the listing it opens**
+     (2026-11-28). Textual's DirectoryTree awaited its ONE serial load
+     queue on the tree's own pump, so a cold folder froze ↑↓ for its
+     whole listing; `LibraryTree._add_to_load_queue` now starts one
+     independent load per folder and → returns at once. Background
+     readers (details = `fs.DETAILS`, crawl, size walk) step aside
+     BETWEEN ENTRIES while a more urgent level claims the share (fs
+     rule 6); a listing the tree waits on is promoted, never deadlocked.
+     The tree lists on its OWN pool (`browser._TREE_POOL`): Textual's
+     workers share 12 threads with every pane probe. Button probes read
+     through `fs.list_dir_behind(…, fs.DETAILS)` — never a private
+     scandir or a stat per entry (2026-11-29: six probes re-read the
+     3,031-entry Music Library on their own while the tree waited).
+   - **the hierarchy is enforced, not conventional** (2026-11-29):
+     nothing outside `fs` lists a folder (`fs.list_dir` /
+     `list_dir_behind` / `walk` / `list_dir_fresh` for casing's
+     spelling checks) — `test_nothing_lists_the_share_around_fs` fails
+     otherwise. Every read the pane makes on its own (the details read,
+     bulk read, video header, .ai canvas, button probes) runs inside
+     `fs.behind(fs.DETAILS)`. LibraryTree keeps DirectoryTree only for
+     its labels and styling: re-root (`watch_path` → `_reroot` worker),
+     `reload`, `_reload`, select and expand are all overridden, list on
+     `_TREE_POOL`, and never await on the tree's pump. The price: keys
+     now arrive MID-reload, so `LibraryTree.cursor_node` answers with
+     the nearest row still in the tree, never a removed one (fuzz-caught:
+     shift+↓ between a folder's reset and its re-listing).
 
 5. **Every color lives in `mediasmith/theme.py`** (Nick's palette,
    todo-4, four states since 2026-10-30: focusable / triggerable /

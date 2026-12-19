@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Iterator
 
 from . import epub as epublib
+from . import fs
 
 CLEAN_SUFFIX = " (clean)"
 
@@ -468,19 +469,28 @@ def folder_books(root: Path) -> list[Path]:
     children only (predictable on a huge NAS tree), skipping files that
     ARE "(clean)" outputs — their sources sit beside them."""
     try:
-        entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
+        # the cached listing, behind the tree (fs rule 5)
+        entries = sorted(fs.list_dir_behind(root, fs.DETAILS),
+                         key=lambda e: e.name.lower())
     except OSError:
         return []
-    return [Path(e.path) for e in entries
-            if not e.is_dir(follow_symlinks=False)
+    return [root / e.name for e in entries
+            if not e.is_dir
             and e.name.lower().endswith(".epub")
             and not e.name.lower().endswith(f"{CLEAN_SUFFIX}.epub".lower())]
 
 
 def probe_folder(root: Path) -> bool:
     """Cheap visibility probe: any direct epub child still lacking its
-    clean sibling."""
-    return any(not clean_target(book).exists() for book in folder_books(root))
+    clean sibling — answered from the same listing, not one stat each."""
+    books = folder_books(root)
+    if not books:
+        return False
+    try:
+        names = {e.name for e in fs.list_dir_behind(root, fs.DETAILS)}
+    except OSError:
+        return False
+    return any(clean_target(book).name not in names for book in books)
 
 
 @dataclass(frozen=True)

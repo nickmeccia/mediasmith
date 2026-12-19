@@ -67,6 +67,16 @@ async def settle(pilot, seconds=0.4, timeout=20.0):
     # away, when a saturated thread pool kept a button probe from
     # starting inside 5s (2026-10-27). Slow is fine; silently wrong is
     # not.
+    # The tree's own loads too (2026-11-29): → and re-roots no longer
+    # hold the tree's pump, so a pressed key returns before the listing
+    # lands — "caught up" includes the rows being there.
+    tree = app.query_one(LibraryTree)
+
+    def tree_idle() -> bool:
+        return not tree._loads and not any(
+            w.group == "reroot" and not w.is_finished for w in tree.workers)
+    if not await until(pilot, tree_idle, timeout):
+        raise AssertionError(f"the tree never finished loading in {timeout}s")
     if not await until(pilot, lambda: not details.busy, timeout):
         raise AssertionError(
             f"the pane never settled in {timeout}s: "
@@ -1229,6 +1239,91 @@ async def test_right_arrow_still_expands_folders(media_tree):
         await settle(pilot)
         assert tree.cursor_node.is_expanded
         assert app.focused is tree
+
+
+async def test_the_tree_keeps_its_keys_while_a_folder_lists(media_tree, monkeypatch):
+    """Nick, 2026-11-28: browsing never waits on a listing. Textual's
+    DirectoryTree awaited its load queue on the tree's own pump, so a
+    cold folder (13.4s on the share) froze ↑↓ until it landed."""
+    from textual import events
+    real = fs._read_listing
+    gate = threading.Event()
+
+    def slow(path, key):
+        if Path(path).name == "Music":
+            gate.wait(10)                   # a cold NAS folder
+        return real(path, key)
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        tree = app.query_one(LibraryTree)
+        await pilot.press("down")
+        await pilot.press("m", "u")                # Music, collapsed
+        await pilot.pause(1.2)                     # type-ahead resets
+        monkeypatch.setattr(fs, "_read_listing", slow)
+        fs.clear_cache()
+        adapters.forget()
+        music = tree.cursor_node
+        app.post_message(events.Key("right", None))
+        await pilot.pause(0.2)
+        app.post_message(events.Key("down", None))
+        moved = await until(pilot, lambda: tree.cursor_node is not music,
+                            timeout=2.0)
+        assert moved, "↓ waited for the listing"
+        below = tree.cursor_node
+        gate.set()                                 # the listing lands
+        assert await until(pilot, lambda: len(music.children) == 2)
+        assert tree.cursor_node is below           # rows above don't move it
+
+
+async def test_a_reroot_does_not_hold_the_tree(media_tree, monkeypatch):
+    """2026-11-29: DirectoryTree's watch_path awaited the new root's
+    listing on the tree's own pump, so the path input, ← on the top row,
+    and ^r all left the tree deaf until the share answered."""
+    real = fs._read_listing
+    gate = threading.Event()
+
+    def slow(path, key):
+        if Path(path) == media_tree.parent:
+            gate.wait(10)                   # the new root: a cold NAS folder
+        return real(path, key)
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        tree = app.query_one(LibraryTree)
+        monkeypatch.setattr(fs, "_read_listing", slow)
+        fs.clear_cache()
+        tree.path = media_tree.parent           # re-root one level up
+        await pilot.pause(0.2)
+        answered = threading.Event()
+        tree.call_later(answered.set)           # runs only if the pump is free
+        assert await until(pilot, answered.is_set, timeout=2.0)
+        gate.set()
+        assert await until(pilot, lambda: any(
+            c.data is not None and Path(c.data.path) == media_tree
+            for c in tree.root.children))
+
+
+async def test_keys_during_a_reload_find_a_live_row(media_tree):
+    """Fuzz-caught, 2026-11-29: with reloads off the tree's pump, shift+↓
+    could land between a folder's reset and its re-listing, while the
+    cursor still named a removed row — siblings.index(node) raised and
+    the app died. The cursor now answers with the folder being re-listed."""
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        tree = app.query_one(LibraryTree)
+        await pilot.press("down")
+        await pilot.press("m", "u")                # Music
+        await pilot.press("right")
+        await settle(pilot)
+        music = tree.cursor_node
+        await pilot.press("down")                  # into Music's children
+        assert tree.cursor_node.parent is music
+        music.remove_children()                    # a reload's reset, mid-way
+        assert tree.cursor_node is music
+        await pilot.press("shift+down", "shift+up", "right", "left")
+        assert app.is_running
 
 
 async def test_up_down_move_between_fields(media_tree):
@@ -2710,8 +2805,8 @@ async def test_copy_paste_duplicates_folder(media_tree):
         await pilot.press("alt+up")              # Books
         await settle(pilot)
         await pilot.press("ctrl+v")
-        await pilot.pause(0.8)
-        assert (media_tree / "Books" / "Music" / "01 Song One.mp3").exists()
+        assert await until(pilot, lambda: (
+            media_tree / "Books" / "Music" / "01 Song One.mp3").exists())
         assert (media_tree / "Music" / "01 Song One.mp3").exists()
 
 

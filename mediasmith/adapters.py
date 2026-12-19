@@ -8,6 +8,7 @@ and the write half takes plain field dicts back.
 from __future__ import annotations
 
 import io
+import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -275,7 +276,8 @@ def _read_image(path: Path) -> ImageDetails:
 
 def _read_folder(path: Path) -> FolderDetails:
     counts: dict[str, int] = {}
-    for entry in fs.list_dir(path):
+    # behind the tree (fs rule 5): the pane never delays a folder opening
+    for entry in fs.list_dir_behind(path, fs.DETAILS):
         if entry.name.startswith("."):
             continue
         kind = kinds.kind_of(Path(entry.name), is_dir=entry.is_dir)
@@ -395,7 +397,7 @@ def bulk_paths_for_folder(path: Path) -> list[Path] | None:
     and the writable children must all share one kind; unwritable files
     (cover.jpg, .nfo, …) are ignored."""
     try:
-        entries = fs.list_dir(path)
+        entries = fs.list_dir_behind(path, fs.DETAILS)
     except OSError:
         return None
     by_kind: dict[str, list[Path]] = {}
@@ -541,13 +543,71 @@ def create_folder(parent: Path, base: str = "untitled folder") -> Path:
     return target
 
 
-def trash(path: Path) -> None:
-    """Send ``path`` to the macOS Trash. Trash IS the undo — that is the
-    design that keeps delete out of the confirm-modal trap. May raise."""
+RECYCLE_DIR = "#recycle"
+"""Synology's recycle bin, at the root of every share that has one on."""
+
+
+def trash(path: Path) -> str:
+    """Send ``path`` somewhere it can come back from; returns where, for
+    the toast. Trash IS the undo — that is the design that keeps delete
+    out of the confirm-modal trap. May raise; never deletes outright.
+
+    An SMB share has no macOS Trash (Nick, 2026-11-29: every ^DEL on the
+    NAS failed "Directory not found", the legacy API's way of saying so;
+    the modern one says "the volume doesn't have one"). A Synology share
+    with its recycle bin on has ``#recycle`` at its root, so the item is
+    RENAMED into it at the same relative path — the layout Synology's
+    own delete hook uses, and a rename on one volume cannot lose data
+    whatever the bin's settings are. A volume with neither refuses.
+    """
     from send2trash import send2trash
-    send2trash(str(path))
+    try:
+        send2trash(str(path))
+        where = "Trash"
+    except OSError as error:
+        bin_ = _recycle_for(path)
+        if bin_ is None:
+            raise OSError(f"{path.name}: this volume has no Trash and no "
+                          f"recycle bin, so nothing was deleted") from error
+        _recycle(path, bin_)
+        where = "the NAS recycle bin"
     forget(path)
     forget(path.parent)     # one child fewer: the bulk probe may flip
+    return where
+
+
+def _volume_root(path: Path) -> Path:
+    path = Path(os.path.abspath(path))
+    while not os.path.ismount(path) and path.parent != path:
+        path = path.parent
+    return path
+
+
+def _recycle_for(path: Path) -> Path | None:
+    root = _volume_root(path.parent)
+    bin_ = root / RECYCLE_DIR
+    if root == Path("/") or not bin_.is_dir():
+        return None
+    if bin_ == path or bin_ in path.parents:
+        return None             # already in the bin: nowhere further to go
+    return bin_
+
+
+def _recycle(path: Path, bin_: Path) -> None:
+    """Rename ``path`` into ``bin_`` at its share-relative path; a name
+    already there gets " (2)", " (3)"… — refuse-overwrite, like
+    everything else that writes."""
+    relative = Path(os.path.abspath(path)).relative_to(bin_.parent)
+    target = bin_ / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stem, suffix = target.stem, target.suffix
+    if path.is_dir():
+        stem, suffix = target.name, ""
+    n = 1
+    while os.path.lexists(target):
+        n += 1
+        target = target.with_name(f"{stem} ({n}){suffix}")
+    os.rename(path, target)
 
 
 def save_details(path: Path, new_name: str, fields: dict[str, str],

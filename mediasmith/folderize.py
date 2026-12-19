@@ -19,7 +19,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import kinds
+from . import fs, kinds
 from .text import sanitize_component as sanitize
 
 SKIPPED_DIR_NAME = "* Skipped"
@@ -81,34 +81,26 @@ def read_tags(path: Path) -> dict[str, str]:
             for name in ("artist", "album") if (value := first(name))}
 
 
-def iter_audio(root: Path, max_dirs: int | None = None):
-    """Lazily yield audio files under ``root``, hidden dirs skipped.
-    ``max_dirs`` bounds the walk (probes must not crawl a whole NAS)."""
-    stack = [root]
-    visited = 0
-    while stack:
-        folder = stack.pop()
-        visited += 1
+def iter_audio(root: Path, max_dirs: int | None = None,
+               level: int = fs.FOREGROUND):
+    """Lazily yield audio files under ``root``, hidden and symlinked dirs
+    skipped. ``max_dirs`` bounds the walk (probes must not crawl a whole
+    NAS).
+
+    Every folder comes from fs's listing cache (fs rule 7), so a walk
+    shares the listings the tree and the prefetcher already made. A
+    background ``level`` (the button probes) also waits its turn before
+    each file the caller reads: each tag read is a trip to the share."""
+    for visited, (folder, entries) in enumerate(fs.walk(root, level), 1):
         if max_dirs is not None and visited > max_dirs:
             return
-        try:
-            entries = list(os.scandir(folder))
-        except OSError:
-            continue
         for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                # /dev/fd/N and friends raise EBADF from a stat; an
-                # entry we can't classify can't hold music — skip it
-                # (fuzz-caught: the probe worker died browsing /dev)
-                continue
-            if is_dir:
-                stack.append(Path(entry.path))
-            elif Path(entry.name).suffix.lower() in kinds.AUDIO_EXTENSIONS:
-                yield Path(entry.path)
+            if (not entry.is_dir and not entry.name.startswith(".")
+                    and Path(entry.name).suffix.lower()
+                    in kinds.AUDIO_EXTENSIONS):
+                if level != fs.FOREGROUND:
+                    fs.turn(level)
+                yield folder / entry.name
 
 
 def find_audio(root: Path) -> list[Path]:
@@ -208,7 +200,7 @@ def probe(root: Path, budget: int = PROBE_BUDGET) -> bool:
     budget is spent, so an organized 3,000-file NAS tree costs a bounded
     number of tag reads."""
     spent = 0
-    for file in iter_audio(root, max_dirs=max(budget, 50)):
+    for file in iter_audio(root, max_dirs=max(budget, 50), level=fs.DETAILS):
         if spent >= budget:
             return False
         spent += 1
@@ -256,8 +248,9 @@ def execute(plan: FolderizePlan) -> tuple[int, int, list[tuple[Path, str]]]:
 
 
 def _prune_empty_dirs(root: Path) -> None:
-    for folder in sorted((p for p in root.rglob("*") if p.is_dir()),
-                         key=lambda p: len(p.parts), reverse=True):
+    # every folder below root, deepest first (rmdir only takes empty ones)
+    below = [folder for folder, _ in fs.walk(root) if folder != root]
+    for folder in sorted(below, key=lambda p: len(p.parts), reverse=True):
         try:
             folder.rmdir()      # only succeeds when empty
         except OSError:

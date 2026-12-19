@@ -21,13 +21,13 @@ nesting accident (folderize's rule).
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import epub as epublib
+from . import fs
 from .text import compose_book_name, infer_author_sort
 
 BOOK_SUFFIXES = (".epub", ".mobi", ".azw3")
@@ -81,13 +81,15 @@ def _loose_books(root: Path) -> dict[str, list[Path]]:
     """Direct-child book files, grouped by stem (the book identity)."""
     groups: dict[str, list[Path]] = {}
     try:
-        entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
+        # the cached listing, behind the tree (fs rule 5)
+        entries = sorted(fs.list_dir_behind(root, fs.DETAILS),
+                         key=lambda e: e.name.lower())
     except OSError:
         return {}
     for entry in entries:
-        if entry.is_dir(follow_symlinks=False):
+        if entry.is_dir:
             continue
-        path = Path(entry.path)
+        path = root / entry.name
         if path.suffix.lower() in BOOK_SUFFIXES:
             groups.setdefault(path.stem, []).append(path)
     return groups

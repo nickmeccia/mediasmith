@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -16,6 +17,7 @@ from rich.style import Style
 from rich.text import Text
 from textual import events, work
 from textual._segment_tools import line_pad
+from textual.await_complete import AwaitComplete
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.geometry import Region, Size
@@ -24,7 +26,7 @@ from textual.strip import Strip
 from textual.suggester import Suggester
 from textual.content import Content
 from textual.widgets import DirectoryTree, Input, Label
-from textual.worker import get_current_worker
+from textual.widgets.directory_tree import DirEntry
 
 from . import actions, adapters, fs, prefetch, text
 from .details import DEBOUNCE_SECONDS, WORD_BINDINGS, DetailsView
@@ -42,6 +44,16 @@ this restore is joined to, and then the join never returns — which wedges
 the tree's message pump for the rest of the session (Nick, 2026-08-22:
 the only way out was to quit the app). Timing out abandons the cursor
 placement, which is a repaint, not a dead app."""
+
+
+_TREE_POOL = ThreadPoolExecutor(max_workers=4,
+                                thread_name_prefix="mediasmith-tree")
+"""The tree's OWN threads (2026-11-28). Textual's thread workers and
+``asyncio.to_thread`` share one default pool — 12 threads here — with
+every pane read and button probe, and a probe parked on the NAS holds
+its thread for seconds. Measured: the pane printed "contains 3031
+folders" while the tree's listing of the same folder was still waiting
+for a thread to run on. Nothing but the tree's listings uses this pool."""
 
 
 def parse_view(value: str) -> tuple[Path, str | None]:
@@ -307,6 +319,21 @@ class LibraryTree(DirectoryTree):
     drawn from the selected row across to the details pane. Both colored
     in app.py's CSS, like every other component class."""
 
+    @property
+    def cursor_node(self):
+        """The cursor's row — never one a reload has already removed.
+
+        A reload no longer holds the tree's keys (2026-11-29), so a key can
+        arrive between a folder's reset and its re-listing, while Tree's
+        ``_cursor_node`` still names a row that is gone. Every command
+        reads the cursor through here, so each one gets the nearest row
+        that still exists — the folder being re-listed — instead of a
+        detached node (the fuzz gate's ``siblings.index`` crash)."""
+        node = self._cursor_node
+        while node is not None and self._tree_nodes.get(node.id) is not node:
+            node = node.parent
+        return node
+
     def _selected_style(self, node) -> Style:
         """How a shift-marked row looks — and how it looks when it is
         ALSO the row under the cursor, which is a pair of its own."""
@@ -391,6 +418,8 @@ class LibraryTree(DirectoryTree):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.guide_depth = 3   # guides render one dash: "├─ ", not "├── "
+        self._loads: dict = {}
+        """node id → asyncio.Event, set when that folder's load lands."""
 
     def show_filtered(self, directory: Path, needle: str | None) -> None:
         """Point the tree at ``directory``, filtered by ``needle`` (or not)."""
@@ -411,9 +440,107 @@ class LibraryTree(DirectoryTree):
 
     # -- parent-context ladder -------------------------------------------------
 
-    async def watch_path(self) -> None:
-        await super().watch_path()
+    def watch_path(self) -> None:
+        """Re-root — as a WORKER, never on the tree's pump (2026-11-29).
+
+        DirectoryTree's watcher awaited the new root's listing (and every
+        folder re-opened under it) on the tree's own message pump, so a
+        re-root — the path input, ← on the top row, ^r — took no keys until
+        the share answered. The reset is instant; the listing lands when
+        it lands, and a newer re-root cancels an older one."""
+        has_cursor = self.cursor_node is not None
+        self.reset_node(self.root, str(self.path), DirEntry(self.PATH(self.path)))
+        self.run_worker(self._reroot(has_cursor), group="reroot",
+                        exclusive=True, exit_on_error=False)
+
+    async def _reroot(self, has_cursor: bool) -> None:
+        await self.reload()
+        if has_cursor:
+            self.cursor_line = 0
         await self._apply_restore()
+
+    def reload(self) -> AwaitComplete:
+        """DirectoryTree's reload minus its load queue (see _load_node)."""
+        return self.reload_node(self.root)
+
+    async def _reload(self, node) -> None:
+        """DirectoryTree._reload, listing on the tree's own pool.
+
+        Upstream's shape — remember what was open and highlighted, reset,
+        re-open, restore the cursor — with two changes: every listing runs
+        on ``_TREE_POOL`` instead of a Textual worker, and a reload whose
+        node was reset again while it listed stops instead of filling the
+        new node with the old answer."""
+        async with self.lock:
+            currently_open: set[Path] = set()
+            to_check = [node]
+            while to_check:
+                checking = to_check.pop()
+                if checking.allow_expand and checking.is_expanded:
+                    if checking.data:
+                        currently_open.add(checking.data.path)
+                    to_check.extend(checking.children)
+
+            highlighted_path: Path | None = None
+            if self.cursor_line > -1:
+                highlighted = self.get_node_at_line(self.cursor_line)
+                if highlighted is not None and highlighted.data is not None:
+                    highlighted_path = highlighted.data.path
+
+            if node.data is not None:
+                self.reset_node(node, str(node.data.path.name),
+                                DirEntry(self.PATH(node.data.path)))
+
+            to_reopen = [node]
+            while to_reopen:
+                reopening = to_reopen.pop()
+                entry = reopening.data
+                if not entry:
+                    continue
+                if reopening.allow_expand and (
+                        entry.path in currently_open or reopening == node):
+                    try:
+                        content = await self._in_pool(reopening)
+                    except Exception:
+                        continue
+                    if reopening.data is not entry:
+                        return          # reset again meanwhile: not ours
+                    entry.loaded = True
+                    self._populate_node(reopening, content)
+                    to_reopen.extend(reopening.children)
+                    reopening.expand()
+
+            if highlighted_path is None:
+                return
+            looking = [node]
+            candidates = set(highlighted_path.parents) | {highlighted_path}
+            best = None
+            while looking:
+                checking = looking.pop()
+                path = checking.data.path if checking.data is not None else None
+                if path in candidates:
+                    best = checking
+                    if path == highlighted_path:
+                        break
+                if (checking.allow_expand and checking.is_expanded
+                        and path in highlighted_path.parents):
+                    looking.extend(checking.children)
+            if best is not None:
+                _ = self._tree_lines        # lines are rebuilt lazily
+                self.cursor_line = best.line
+
+    def _on_tree_node_selected(self, ev) -> None:
+        # replaces DirectoryTree's handler, which spent a thread hop (a
+        # stat, for the root's plain Path) asking what allow_expand says
+        ev.stop()
+        ev.prevent_default()
+        entry = ev.node.data
+        if entry is None:
+            return
+        if ev.node.allow_expand:
+            self.post_message(self.DirectorySelected(ev.node, entry.path))
+        else:
+            self.post_message(self.FileSelected(ev.node, entry.path))
 
     async def anchor(self, directory: Path, cursor: Path | None = None) -> None:
         """Show ``directory`` in the context of its parent: the parent is
@@ -635,27 +762,96 @@ class LibraryTree(DirectoryTree):
             label.stylize(self._selected_style(node))
         return label
 
-    def _directory_content(self, location: Path, worker):
+    def _directory_content(self, location: Path, worker=None):
         # CachedPaths answer the tree's per-entry is_dir() calls (populate)
         # from the listing cache — no stat per entry, cheap revisits.
         needle = self.view_filter
-        if needle is not None and Path(location) != Path(self.path).expanduser().resolve():
+        # abspath, not resolve(): resolving is an lstat per path component
+        if needle is not None and Path(location) != Path(
+                os.path.abspath(Path(self.path).expanduser())):
             needle = None   # the filter applies to the root directory only
         for child in fs.cached_children(location):
-            if worker.is_cancelled:
+            if worker is not None and worker.is_cancelled:
                 break
             if needle is None or child.name.lower().startswith(needle.lower()):
                 yield child
 
-    @work(thread=True, exit_on_error=False)
-    def _load_directory(self, node):
-        # Finder-style order — the base class sorts directories first.
+    # -- loading: one independent load per folder (Nick, 2026-11-28) ----------
+    #
+    # Textual's DirectoryTree loads through ONE queue, one folder at a time,
+    # and its expand handler AWAITS that queue on the tree's own message
+    # pump. So while a cold folder listed (13.4s for the Music Library) the
+    # tree took no keys at all, and a folder opened next waited behind it —
+    # measured: ↓ pressed during a 3s listing moved the cursor after 4.8s.
+    # Here every folder loads on its own worker, → returns at once, and the
+    # children are put in place whenever they land, if the node that asked
+    # is still in the tree. Browsing never waits on a listing it is not
+    # looking inside.
+
+    def _add_to_load_queue(self, node) -> AwaitComplete:
+        """Start ``node``'s load unless it has one; the result awaits THIS
+        folder's load only (Textual's awaited the whole queue)."""
         assert node.data is not None
-        path = Path(node.data.path).expanduser().resolve()
-        return sorted(
-            self.filter_paths(self._directory_content(path, get_current_worker())),
-            key=lambda p: fs.sort_key(p.name),
-        )
+        if not node.data.loaded:
+            node.data.loaded = True
+            done = self._loads[node.id] = asyncio.Event()
+            self.run_worker(self._load_node(node, node.data, done),
+                            group="tree-loads", exit_on_error=False)
+        return AwaitComplete(self._wait_loaded(self._loads.get(node.id)))
+
+    @staticmethod
+    async def _wait_loaded(done: asyncio.Event | None) -> None:
+        if done is not None:
+            await done.wait()
+
+    def _listing_for(self, node) -> list[Path]:
+        """One folder's children, sorted Finder-style (the base class sorts
+        directories first), for the tree's own pool. No ``resolve()``: the
+        tree's paths are already absolute, and resolving costs one lstat
+        per path component — four trips to the share before the listing
+        even starts."""
+        path = Path(os.path.abspath(Path(node.data.path).expanduser()))
+        return sorted(self.filter_paths(self._directory_content(path)),
+                      key=lambda p: fs.sort_key(p.name))
+
+    async def _in_pool(self, node) -> list[Path]:
+        return await asyncio.get_running_loop().run_in_executor(
+            _TREE_POOL, self._listing_for, node)
+
+    async def _load_node(self, node, entry, done: asyncio.Event) -> None:
+        try:
+            content = await self._in_pool(node)
+        except Exception:
+            content = None
+        try:
+            # a re-root or a reload_node replaced this node (or its entry)
+            # while it listed: the answer belongs to nobody now
+            if (content and node.data is entry
+                    and self._tree_nodes.get(node.id) is node):
+                cursor = self.cursor_node
+                self._populate_node(node, content)
+                if cursor is not None and cursor is not node:
+                    # rows landing ABOVE the cursor must not slide it onto
+                    # another row: it stays on the one it was on. Lines
+                    # are rebuilt lazily, so read them before cursor.line.
+                    _ = self._tree_lines
+                    if cursor.line >= 0 and cursor.line != self.cursor_line:
+                        self._sel_keep = True   # same row: keep selection
+                        self.cursor_line = cursor.line
+                self._recenter_cursor()
+        finally:
+            if self._loads.get(node.id) is done:
+                del self._loads[node.id]
+            done.set()
+
+    def _on_tree_node_expanded(self, ev) -> None:
+        # replaces DirectoryTree's handler, which awaited the load queue
+        # here, on the tree's pump; prevent_default keeps it from running
+        ev.stop()
+        ev.prevent_default()
+        if ev.node.data is not None and ev.node.allow_expand:
+            self._add_to_load_queue(ev.node)
+        self._recenter_cursor()
 
     def filter_paths(self, paths):
         if getattr(self.app, "show_hidden", True):
@@ -784,7 +980,13 @@ class LibraryTree(DirectoryTree):
     async def action_refresh(self) -> None:
         """Force a re-read: drop the caches (SMB can serve stale mtimes,
         and the details cache is only ever invalidated by our own writes),
-        reload, and keep expansion, cursor, and details."""
+        reload, and keep expansion, cursor, and details. A worker in the
+        re-root group, so the tree keeps its keys while the share answers
+        (watch_path)."""
+        self.run_worker(self._refresh(), group="reroot", exclusive=True,
+                        exit_on_error=False)
+
+    async def _refresh(self) -> None:
         fs.clear_cache()
         adapters.forget()
         # the pane short-circuits a re-select of what it already shows, so
@@ -915,8 +1117,8 @@ class LibraryTree(DirectoryTree):
     # scroll_y == cursor_line once the refresh has settled. call_after_refresh
     # runs after the rebuild+load-driven scroll, so it corrects a bad landing
     # rather than racing it.
-    def on_tree_node_expanded(self, ev) -> None:
-        self._recenter_cursor()
+    # (the expanded half lives in _on_tree_node_expanded, which replaces
+    # DirectoryTree's own handler — a class answers with one of the two)
 
     def on_tree_node_collapsed(self, ev) -> None:
         self._recenter_cursor()

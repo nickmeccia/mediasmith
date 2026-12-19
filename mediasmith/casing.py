@@ -27,13 +27,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from . import fs
+
 TEMP_SUFFIX = ".mediasmith-case"
 """Halfway house for a case-only rename an SMB server treats as a no-op."""
 
 
 def _entries(folder: Path) -> list[str]:
     try:
-        return os.listdir(folder)
+        # fresh, never cached: a case-only rename may not move the mtime
+        return [e.name for e in fs.list_dir_fresh(folder)]
     except OSError:
         return []
 

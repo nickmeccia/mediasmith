@@ -488,3 +488,51 @@ def test_cache_is_bounded(tmp_path):
     assert len(adapters._cache) == adapters._CACHE_LIMIT
     assert adapters.peek(tmp_path / "000.mp3") is None   # oldest evicted
     assert adapters.peek(tmp_path / f"{adapters._CACHE_LIMIT + 4:03}.mp3")
+
+
+# -- trash on a share with no macOS Trash (2026-11-29) -------------------------
+
+
+@pytest.fixture
+def no_mac_trash(tmp_path, monkeypatch):
+    """A volume like the NAS: send2trash refuses, its root is tmp_path."""
+    import send2trash
+
+    def refuse(path):
+        raise OSError("Directory not found")
+    monkeypatch.setattr(send2trash, "send2trash", refuse)
+    monkeypatch.setattr(adapters, "_volume_root", lambda path: tmp_path)
+    return tmp_path
+
+
+def test_trash_falls_back_to_the_synology_recycle_bin(no_mac_trash):
+    root = no_mac_trash
+    (root / "#recycle").mkdir()
+    song = root / "AUDIO" / "Album" / "01 Song.mp3"
+    song.parent.mkdir(parents=True)
+    song.write_text("x")
+    assert adapters.trash(song) == "the NAS recycle bin"
+    assert not song.exists()
+    assert (root / "#recycle" / "AUDIO" / "Album" / "01 Song.mp3").read_text() == "x"
+
+
+def test_recycle_never_overwrites(no_mac_trash):
+    root = no_mac_trash
+    (root / "#recycle" / "A").mkdir(parents=True)
+    (root / "#recycle" / "A" / "f.txt").write_text("old")
+    (root / "A").mkdir()
+    (root / "A" / "f.txt").write_text("new")
+    (root / "A" / "Folder").mkdir()
+    adapters.trash(root / "A" / "f.txt")
+    adapters.trash(root / "A" / "Folder")
+    assert (root / "#recycle" / "A" / "f.txt").read_text() == "old"
+    assert (root / "#recycle" / "A" / "f (2).txt").read_text() == "new"
+    assert (root / "#recycle" / "A" / "Folder").is_dir()
+
+
+def test_trash_refuses_where_nothing_could_bring_it_back(no_mac_trash):
+    victim = no_mac_trash / "keep.txt"
+    victim.write_text("x")
+    with pytest.raises(OSError, match="nothing was deleted"):
+        adapters.trash(victim)
+    assert victim.exists()

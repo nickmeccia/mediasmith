@@ -1925,7 +1925,8 @@ class DetailsView(VerticalScroll, can_focus=True):
         # one pass for the kind, the album-folder probe, and the details:
         # three filesystem answers the pane used to take on its own thread
         try:
-            resolved = adapters.resolve(target, is_dir=is_dir)
+            with fs.behind(fs.DETAILS):     # the tree's listings go first
+                resolved = adapters.resolve(target, is_dir=is_dir)
         except Exception as error:
             self.app.call_from_thread(self._read_failed, target, error)
             return
@@ -2122,7 +2123,8 @@ class DetailsView(VerticalScroll, can_focus=True):
         module, attr, _ = self.BUTTON_PROBES[name]
         test = getattr(module, attr)
         try:
-            ready = bool(test(path))
+            with fs.behind(fs.DETAILS):     # the tree's listings go first
+                ready = bool(test(path))
         except Exception:
             ready = False       # a probe that cannot answer offers no button
         try:
@@ -2214,7 +2216,8 @@ class DetailsView(VerticalScroll, can_focus=True):
     def _bulk_read_worker(self, paths: list[Path]) -> None:
         # N tag reads is slower than one: NAS rule, off the UI thread.
         try:
-            bulk = adapters.read_bulk(paths)
+            with fs.behind(fs.DETAILS):
+                bulk = adapters.read_bulk(paths)
         except Exception as error:
             self.app.call_from_thread(self._bulk_read_failed, paths, error)
             return
@@ -2335,8 +2338,9 @@ class DetailsView(VerticalScroll, can_focus=True):
     @work(thread=True, exclusive=True, group="probe")
     def _probe_container(self, path: Path) -> None:
         """Title and codec in one worker: two reads of the same header."""
-        title = adapters.probe_video_title(path) or "—"
-        codec = adapters.probe_video_codec(path) or "—"
+        with fs.behind(fs.DETAILS):
+            title = adapters.probe_video_title(path) or "—"
+            codec = adapters.probe_video_codec(path) or "—"
         if self.path == path:
             self.app.call_from_thread(self._set, "video-title", title)
             self.app.call_from_thread(self._set, "video-codec", codec)
@@ -2430,7 +2434,8 @@ class DetailsView(VerticalScroll, can_focus=True):
 
         Off the event loop on purpose: it inflates the file's private data
         (½ MB on a real logo), and the library lives on SMB."""
-        canvas = illustrator.read_canvas(path)
+        with fs.behind(fs.DETAILS):
+            canvas = illustrator.read_canvas(path)
         if canvas is not None:
             self.app.call_from_thread(self._canvas_probed, path, canvas)
 
@@ -4682,15 +4687,15 @@ class DetailsView(VerticalScroll, can_focus=True):
             if not path.exists():       # the stat belongs HERE, not on the
                 raise FileNotFoundError(   # event loop (rule 4)
                     f"{path.name} is already gone")
-            adapters.trash(path)
+            where = adapters.trash(path)
         except Exception as error:
             self.app.call_from_thread(
                 self.notify, str(error), title="delete", severity="error")
             return
-        self.app.call_from_thread(self._deleted, path)
+        self.app.call_from_thread(self._deleted, path, where)
 
-    def _deleted(self, path: Path) -> None:
-        self.notify(f"{path.name} moved to Trash", title="delete")
+    def _deleted(self, path: Path, where: str = "Trash") -> None:
+        self.notify(f"{path.name} moved to {where}", title="delete")
         fs.clear_cache()
         self.post_message(self.Deleted(path))
 

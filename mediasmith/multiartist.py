@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import fs
 from .folderize import iter_audio
 from .text import sanitize_component as sanitize
 
@@ -144,7 +145,7 @@ def build_plan(root: Path) -> MultiArtistPlan:
 def probe(root: Path, budget: int = PROBE_BUDGET) -> bool:
     """Whether any file under ``root`` is tangled — the button test."""
     spent = 0
-    for file in iter_audio(root, max_dirs=max(budget, 50)):
+    for file in iter_audio(root, max_dirs=max(budget, 50), level=fs.DETAILS):
         if spent >= budget:
             return False
         spent += 1
