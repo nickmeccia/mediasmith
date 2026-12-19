@@ -5271,10 +5271,12 @@ async def test_a_comic_folder_offers_shrink(media_tree):
         assert "shrink" not in _bar_names(app)
 
 
-async def test_shrink_previews_before_it_rewrites_anything(media_tree):
-    """It REPLACES the pages, so the preview is the whole confirmation —
-    and nothing may be written until Apply."""
+async def test_shrink_opens_at_the_source_and_changes_nothing(media_tree):
+    """The wizard's first state is the source itself (Nick, 2026-12-19):
+    every field at the book's highest value, the size row saying
+    "unchanged", and esc writing nothing."""
     from mediasmith.details import DetailsView
+    from mediasmith.comics import Settings
     folder = _make_comic(media_tree)
     untouched = {p.name: p.read_bytes() for p in folder.iterdir()}
     app = MediasmithApp(media_tree)
@@ -5282,31 +5284,46 @@ async def test_shrink_previews_before_it_rewrites_anything(media_tree):
         await _goto_folder(app, pilot, "Scratch Comic 001")
         pane = app.query_one(DetailsView)
         await _fire(app, pilot, "shrink")
-        assert await until(pilot, lambda: pane.plan_preview_open()) is True
-        plan = pane._shrink_plan
-        assert len(plan.pages) == 4
-        assert plan.after_total < plan.before_total
-        assert {p.name: p.read_bytes() for p in folder.iterdir()} == untouched
-        text = str(app.query_one("#plan-tree").render())
-        assert "4 pages" in text
-        assert "REPLACED" in text
-
-        await pilot.press("escape")                    # cancel writes nothing
+        assert await until(pilot, lambda: pane._shrink_scanned) is True
+        assert pane._shrink_settings == Settings(100, "4:4:4", 1800)
+        size = str(app.query_one("#shrink-size").render())
+        assert "unchanged" in size
+        assert "q100 · 4:4:4" in str(app.query_one("#shrink-source").render())
+        pane.action_shrink_apply()                     # nothing to apply
         await settle(pilot)
         assert {p.name: p.read_bytes() for p in folder.iterdir()} == untouched
 
+        await pilot.press("escape")                    # closes, writes nothing
+        await settle(pilot)
+        assert pane._shrink_open is False
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == untouched
 
-async def test_shrink_applies_in_place_and_keeps_the_page_order(media_tree):
+
+async def test_shrink_steppers_preview_the_selection_and_apply(media_tree):
+    """←→ move a setting, the size row re-estimates the FOLDER, and apply
+    rewrites every page in place at what was chosen."""
+    from mediasmith import comics
+    from mediasmith.details import DetailsView
     folder = _make_comic(media_tree)
     before = {p.name: p.stat().st_size for p in folder.iterdir()}
     app = MediasmithApp(media_tree)
     async with app.run_test(size=(120, 40)) as pilot:
-        from mediasmith.details import DetailsView
         await _goto_folder(app, pilot, "Scratch Comic 001")
         pane = app.query_one(DetailsView)
         await _fire(app, pilot, "shrink")
-        assert await until(pilot, lambda: pane.plan_preview_open()) is True
-        pane.action_plan_apply()
+        assert await until(pilot, lambda: pane._shrink_scanned) is True
+        for _ in range(3):
+            await pilot.press("shift+left")            # q100 → q85
+        await pilot.press("down", "left", "left")      # 4:4:4 → 4:2:0
+        assert pane._shrink_settings.quality == 85
+        assert pane._shrink_settings.chroma == "4:2:0"
+        assert await until(
+            pilot, lambda: pane._shrink_estimate is not None) is True
+        size = str(app.query_one("#shrink-size").render())
+        assert "4 of 4 pages change" in size
+        assert {p.name: p.stat().st_size for p in folder.iterdir()} == before
+
+        pane.action_shrink_apply()
         assert await until(
             pilot,
             lambda: sum(p.stat().st_size for p in folder.iterdir())
@@ -5314,7 +5331,9 @@ async def test_shrink_applies_in_place_and_keeps_the_page_order(media_tree):
         await settle(pilot, timeout=40)
     after = {p.name: p.stat().st_size for p in folder.iterdir()}
     assert sorted(after) == sorted(before)             # names, hence order
-    assert sum(after.values()) < sum(before.values()) / 2
+    for path in folder.iterdir():
+        page = comics.measure(path)
+        assert (page.quality, page.chroma) == (85, "4:2:0")
 
 
 async def _goto_image(app, pilot, name="photo.png"):
@@ -5322,6 +5341,50 @@ async def _goto_image(app, pilot, name="photo.png"):
     await _goto_row(app, pilot, "Pics")
     await pilot.press("right")
     await _goto_row(app, pilot, name)
+
+
+async def test_shrink_preview_steps_pages_zoom_and_view(media_tree):
+    """page / zoom / position change only what is SHOWN; v flips to the
+    source and a settings nudge flips back to the result."""
+    from mediasmith.details import DetailsView
+    from mediasmith.images import IMAGES_OK
+    _make_comic(media_tree)
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _goto_folder(app, pilot, "Scratch Comic 001")
+        pane = app.query_one(DetailsView)
+        await _fire(app, pilot, "shrink")
+        assert await until(pilot, lambda: pane._shrink_scanned) is True
+        settings = pane._shrink_settings
+        app.query_one("#shrink-page").focus()
+        await pilot.press("right")
+        assert pane._shrink_index == 1
+        await pilot.press("down", "right", "down", "right", "right")
+        assert (pane._shrink_zoom, pane._shrink_position) == ("100%", "bottom")
+        assert pane._shrink_settings == settings        # nothing to write
+        pane.action_shrink_view()
+        assert pane._shrink_view == "source"
+        app.query_one("#shrink-quality").focus()
+        await pilot.press("left")
+        assert pane._shrink_view == "result"
+        picture = app.query_one("#shrink-image")
+        if not IMAGES_OK or not hasattr(picture, "image"):
+            pytest.skip("images unavailable in this environment")
+        assert await until(pilot, lambda: picture.image is not None) is True
+        area = pane.scrollable_content_region
+        assert picture.region.bottom <= area.bottom
+
+
+async def test_shrink_on_one_image_hides_the_page_row(media_tree):
+    from mediasmith.details import DetailsView
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _goto_image(app, pilot)
+        pane = app.query_one(DetailsView)
+        await _fire(app, pilot, "shrink")
+        assert await until(pilot, lambda: pane._shrink_scanned) is True
+        assert app.query_one("#shrink-row-page").display is False
+        assert len(pane._shrink_pages) == 1
 
 
 async def test_crop_opens_a_wizard_with_a_ratio_and_four_edges(media_tree):

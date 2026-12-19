@@ -20,6 +20,7 @@ import io
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -575,40 +576,6 @@ def _mk(text: str) -> str:
 PLAN_PREVIEW_LINES = 40
 
 
-def render_shrink(plan) -> str:
-    """The shrink preview: what each page costs now, and what the whole
-    thing would cost after. The estimate names its own sample, because
-    an estimate that does not is a promise (comics.py)."""
-    pages = len(plan.pages)
-    tall = plan.tallest
-    resizing = plan.resizes
-    lines = [
-        f"{pages} page{'s' if pages != 1 else ''}, "
-        f"{human_size(plan.before_total)} → "
-        f"[bold]{human_size(plan.after_total)}[/]  "
-        f"[dim]({plan.ratio:.0%}, estimated from "
-        f"{plan.sampled} page{'s' if plan.sampled != 1 else ''})[/]",
-        "",
-        f"  JPEG quality {plan.quality}, 4:2:0 chroma",
-    ]
-    if resizing:
-        lines.append(f"  tallest page {tall}px → {plan.height}px "
-                     f"[dim](a spread keeps its width)[/]")
-    else:
-        lines.append(f"  {tall}px tall, near enough to {plan.height} — "
-                     f"[dim]re-encoded, not resampled[/]")
-    lines += ["",
-              "  [dim]Pages are REPLACED, every one as JPEG at the same"
-              " size — even a page that grows.[/]", ""]
-    for page in plan.pages[:8]:
-        lines.append(f"    {_mk(page.path.name)}  "
-                     f"[dim]{page.width}×{page.height}, "
-                     f"{human_size(page.before)}[/]")
-    if pages > 8:
-        lines.append(f"    [dim]…and {pages - 8} more[/]")
-    return "\n".join(lines)
-
-
 def render_plan(plan) -> str:
     """The folderize preview: the structure the apply button will build."""
     n = len(plan.moves)
@@ -956,6 +923,85 @@ class CropControl(Static, can_focus=True):
 
     def action_close(self) -> None:
         self.screen.query_one(DetailsView)._crop_close()
+
+
+SHRINK_CONTROLS: tuple[tuple[str, str], ...] = (
+    ("quality", "quality"), ("chroma", "chroma"), ("height", "height"))
+"""The three choices Shrink used to make by itself (comics.py)."""
+
+SHRINK_LOOK: tuple[tuple[str, str], ...] = (
+    ("page", "page"), ("zoom", "zoom"), ("position", "position"))
+"""How the preview is looked at — they change what is SHOWN, never what
+apply writes."""
+
+SHRINK_ZOOMS = ("fit", "100%", "200%")
+"""100% is one SOURCE pixel per screen pixel: the result is scaled back
+up to the source's size, so a lowered height shows as the softness it
+will be when you zoom in on the iPad."""
+SHRINK_POSITIONS = ("top", "middle", "bottom")
+
+SHRINK_HINT = "←→ adjust · ⇧←→ big step · esc close"
+
+
+class ShrinkControl(Static, can_focus=True):
+    """One Shrink control: ←→ nudge a setting (⇧ by a big step) or step
+    through the preview's page, zoom and position. TraceControl's shape."""
+
+    BINDINGS = [
+        Binding("left", "nudge(-1)", show=False),
+        Binding("right", "nudge(1)", show=False),
+        Binding("shift+left", "nudge(-1, True)", show=False),
+        Binding("shift+right", "nudge(1, True)", show=False),
+        Binding("escape", "close", show=False),
+    ]
+
+    def __init__(self, control: str, **kwargs) -> None:
+        super().__init__("", classes="shrink-control", **kwargs)
+        self.control = control
+
+    def action_nudge(self, direction: int, big: bool = False) -> None:
+        self.screen.query_one(DetailsView)._shrink_nudge(
+            self.control, direction, big)
+
+    def action_close(self) -> None:
+        self.screen.query_one(DetailsView)._shrink_close()
+
+
+def zoomed(picture, source_size: tuple[int, int], zoom: str, position: str,
+           room: tuple[int, int]):
+    """The part of ``picture`` the preview shows, at screen pixels.
+
+    ``fit`` shrinks the whole page into ``room``. ``100%``/``200%`` are
+    relative to the SOURCE (``source_size``): a picture smaller than its
+    source — a lowered height — is scaled back up, so flipping between
+    the two compares the same patch of drawing. The patch is centred
+    across and placed down the page by ``position``."""
+    from PIL import Image
+    room_w, room_h = max(1, room[0]), max(1, room[1])
+    if zoom == "fit":
+        scale = min(room_w / picture.width, room_h / picture.height, 1.0)
+        size = (max(1, round(picture.width * scale)),
+                max(1, round(picture.height * scale)))
+        return picture.resize(size, Image.Resampling.LANCZOS)
+    times = 2 if zoom == "200%" else 1
+    source_w, source_h = source_size
+    # the patch, in source pixels, then in the picture's own
+    patch_w = min(source_w, room_w // times)
+    patch_h = min(source_h, room_h // times)
+    factor = picture.width / source_w
+    crop_w = max(1, round(patch_w * factor))
+    crop_h = max(1, round(patch_h * factor))
+    left = max(0, (picture.width - crop_w) // 2)
+    top = {"top": 0, "middle": (picture.height - crop_h) // 2,
+           "bottom": picture.height - crop_h}[position]
+    patch = picture.crop((left, max(0, top), left + crop_w,
+                          max(0, top) + crop_h))
+    size = (patch_w * times, patch_h * times)
+    if patch.size == size:
+        return patch
+    method = (Image.Resampling.NEAREST if times > 1 and factor >= 1
+              else Image.Resampling.BICUBIC)
+    return patch.resize(size, method)
 
 
 class EditForm(Vertical):
@@ -1309,7 +1355,28 @@ class DetailsView(VerticalScroll, can_focus=True):
         self._omnibus_editing = False   # the editable split form is on show
         self._folderize_ready = False   # probe: this folder has work to do
         self._shrink_ready = False      # probe: this folder is a comic
-        self._shrink_plan: comics.ShrinkPlan | None = None
+        # Shrink's wizard (comics.py): the selection's pages, measured in
+        # a worker; the settings start at the source and are the user's
+        # from the first nudge on (_shrink_nudged)
+        self._shrink_open = False
+        self._shrink_subject: Path | None = None   # what it acts on
+        self._shrink_folder = False     # a folder of pages, not one image
+        self._shrink_pages: tuple[comics.Page, ...] = ()
+        self._shrink_scanned = False    # every page measured
+        self._shrink_count = 0          # pages listed (measured or not)
+        self._shrink_settings = comics.Settings()
+        self._shrink_nudged: set[str] = set()
+        self._shrink_index = 0          # the page the preview shows
+        self._shrink_zoom = "fit"
+        self._shrink_position = "top"
+        self._shrink_view = "result"    # or "source"
+        self._shrink_source = None      # the preview page, decoded (PIL)
+        self._shrink_output = None      # (key, picture): the last encode
+        self._shrink_estimate: comics.Estimate | None = None
+        self._shrink_gen = 0            # bumps per render: stale drops
+        self._shrink_est_gen = 0
+        self._shrink_debounce = None
+        self._shrink_est_debounce = None
         self._folderize_plan: folderize.FolderizePlan | None = None
         self._standardize_ready = False     # probe: uncleaned epubs below
         self._sort_ready = False            # probe: unwrapped books below
@@ -1541,6 +1608,33 @@ class DetailsView(VerticalScroll, can_focus=True):
         with Vertical(id="panel-omnibus"):
             yield OmnibusForm(id="omnibus-form")
 
+        # not a kind panel either: Shrink's wizard (comics.py), which acts
+        # on a FOLDER as often as an image, so it owns its own picture
+        # rather than borrowing the image panel's. Like Image Trace it
+        # takes over the pane while it is open.
+        with Vertical(id="panel-shrink"):
+            width = len("position") + LABEL_GUTTER
+            for name, label in SHRINK_CONTROLS:
+                with Horizontal(classes="shrink-row prow"):
+                    yield FieldLabel(label, width, classes="fkey")
+                    yield ShrinkControl(name, id=f"shrink-{name}")
+            yield self._row("source", "shrink-source", width)
+            yield self._row("size", "shrink-size", width)
+            with Vertical(id="shrink-look"):
+                for name, label in SHRINK_LOOK:
+                    with Horizontal(classes="shrink-row prow",
+                                    id=f"shrink-row-{name}"):
+                        yield FieldLabel(label, width, classes="fkey")
+                        yield ShrinkControl(name, id=f"shrink-{name}")
+            yield Static(SHRINK_HINT, id="shrink-hint")
+            yield ActionBar(
+                Action("shrink_apply", "apply", "a",
+                       button_id="shrink-apply-btn"),
+                Action("shrink_view", "view source", "v",
+                       button_id="shrink-view-btn"),
+                id="shrink-bar")
+            yield image_widget(self.images, id="shrink-image")
+
         # the three bars, in the order the mockup stacks them: what the
         # STATE offers, then what every file offers, then what this kind
         # offers. Each composed once with the actions that name it. They
@@ -1575,6 +1669,7 @@ class DetailsView(VerticalScroll, can_focus=True):
         self.query_one("#row-art-path").display = False
         self.query_one("#plan-preview").display = False
         self.query_one("#panel-omnibus").display = False
+        self.query_one("#panel-shrink").display = False
         self.query_one("#book-cover-div").display = False
         self.query_one("#shift-div").display = False
         self.query_one("#gif-div").display = False
@@ -1858,6 +1953,7 @@ class DetailsView(VerticalScroll, can_focus=True):
         self._resize_hide()     # browsing away closes the divs (no pending
         self._gif_hide()        # state to lose — both write siblings)
         self._shift_hide()      # browsing away drops a pending shift
+        self._shrink_hide()     # nothing pends: apply is the only write
         if not keep_trace:
             self._trace_hide(restore=False)
 
@@ -2543,6 +2639,9 @@ class DetailsView(VerticalScroll, can_focus=True):
         if self._trace_open:
             self.query_one(TraceControl).focus(scroll_visible)
             return self
+        if self._shrink_open:
+            self.query_one(ShrinkControl).focus(scroll_visible)
+            return self
         inputs = self._field_inputs()
         if inputs:
             inputs[0].focus(scroll_visible)
@@ -2791,6 +2890,8 @@ class DetailsView(VerticalScroll, can_focus=True):
             return {"gif_make", "gif"}
         if self._within("#trace-div"):          # Image Trace
             return {"trace_save", "trace_view"}
+        if self._within("#panel-shrink"):       # Shrink
+            return {"shrink_apply", "shrink_view"}
         if self._within("#panel-omnibus"):      # Split Omnibus
             return {"plan_apply", "plan_cancel"}
         return None
@@ -2860,6 +2961,10 @@ class DetailsView(VerticalScroll, can_focus=True):
         if self._within("#trace-div"):
             return [*self.query(TraceControl),
                     self.query_one("#trace-bar", ActionBar).buttons()]
+        if self._within("#panel-shrink"):
+            return [*(c for c in self.query(ShrinkControl)
+                      if c.parent is not None and c.parent.display),
+                    self.query_one("#shrink-bar", ActionBar).buttons()]
         if self._within("#gif-div"):
             return [self.query_one("#gif-fps", FieldInput),
                     self.query_one("#gif-width", FieldInput),
@@ -2948,6 +3053,9 @@ class DetailsView(VerticalScroll, can_focus=True):
             return
         if self._trace_open:                # esc (or ←) from a trace button
             self._trace_close()
+            return
+        if self._shrink_open:               # esc from a shrink button
+            self._shrink_close()
             return
         if not self.dirty:
             self.app.action_focus_tree()
@@ -3852,11 +3960,14 @@ class DetailsView(VerticalScroll, can_focus=True):
         self.call_after_refresh(self._redraw_spine)   # rows moved
         if self._trace_open:                    # the picture refits
             self._trace_schedule()
+        if self._shrink_open:
+            self._shrink_schedule()
 
-    def _trace_box(self) -> tuple[int, int] | None:
+    def _trace_box(self, cover=None) -> tuple[int, int] | None:
         """The (columns, rows) the picture may fill: from its own top-left
         corner to the pane's bottom-right, inside the scrollbars."""
-        cover = self.query_one("#cover-image")
+        if cover is None:
+            cover = self.query_one("#cover-image")
         area = self.scrollable_content_region
         if not cover.display or cover.region.width < 1:
             return None
@@ -3958,8 +4069,7 @@ class DetailsView(VerticalScroll, can_focus=True):
     # whichever plan is open receives them.
 
     def plan_preview_open(self) -> bool:
-        return (self._shrink_plan is not None
-                or self._folderize_plan is not None
+        return (self._folderize_plan is not None
                 or self._multiartist_plan is not None
                 or self._omnibus_plan is not None
                 or self._sort_plan is not None)
@@ -3992,12 +4102,7 @@ class DetailsView(VerticalScroll, can_focus=True):
     def action_plan_apply(self) -> None:
         if not self.plan_preview_open():    # a stray ^a must not yank focus
             return
-        if self._shrink_plan is not None:
-            plan = self._shrink_plan
-            self._shrink_plan = None
-            self.job("shrink", "shrink", "re-encoding…")
-            self._shrink_exec_worker(plan)
-        elif self._folderize_plan is not None:
+        if self._folderize_plan is not None:
             plan = self._folderize_plan
             self._folderize_plan = None
             self.job("folderize", "folderize", "organizing…")
@@ -4034,7 +4139,6 @@ class DetailsView(VerticalScroll, can_focus=True):
         self._omnibus_plan = None
         self._omnibus_editing = False
         self._sort_plan = None
-        self._shrink_plan = None
         if self.path is not None:               # restore the normal view
             self.preview(self.path, immediate=True, force=True)
         self.app.action_focus_tree()            # ascend out of the pane
@@ -4064,11 +4168,17 @@ class DetailsView(VerticalScroll, can_focus=True):
                  f"should go{more}. This filesystem can't hold both "
                  f"spellings — rename it?", title=title)
 
-    # -- shrink a comic ----------------------------------------------------------
-    # The fifth plan-shaped action (comics.py). Unlike the other four it
-    # REWRITES the files it names instead of moving them, so the preview
-    # is doing more work than usual: it is the only confirmation there
-    # is, and what it promises — the size — is what the user is here for.
+    # -- shrink a comic: the stepper wizard (comics.py) ----------------------------
+    # Quality, chroma and height are the user's to choose (Nick,
+    # 2026-12-19), so Shrink is Image Trace's shape now rather than a plan
+    # preview: steppers that start at the source, a size row that says
+    # what the SELECTION will weigh, the page as it will come out, and
+    # apply. It rewrites in place, so nothing is written before apply —
+    # and esc simply closes.
+    #
+    # It opens at once, on the first page's settings: measuring a
+    # 200-page book's headers is seconds over SMB, so the rest are read
+    # behind it and raise any field the user has not touched yet.
 
     def _shrink_target(self):
         """What Shrink would act on: a folder of pages, or one image."""
@@ -4082,38 +4192,456 @@ class DetailsView(VerticalScroll, can_focus=True):
 
     def action_shrink(self) -> None:
         target = self._shrink_target()
-        if target is None:
+        if target is None or self._shrink_open:
             return
-        self.job("shrink", "shrink", "measuring…")
-        self._shrink_plan_worker(target)
+        self._trace_hide()                      # one wizard at a time
+        self._crop_close(restore=False)
+        self._resize_hide()
+        self._shrink_subject = target
+        self._shrink_folder = self.kind != kinds.IMAGE
+        self._shrink_pages = ()
+        self._shrink_scanned = False
+        self._shrink_count = 0
+        self._shrink_settings = comics.Settings()
+        self._shrink_nudged = set()
+        self._shrink_index = 0
+        self._shrink_view = "result"
+        self._shrink_source = None
+        self._shrink_output = None
+        self._shrink_estimate = None
+        self._shrink_open = True
+        self._shrink_apply_layout()
+        self._shrink_refresh()
+        self.app.reveal_details()               # narrow: display, then focus
+        self.query_one("#shrink-quality", ShrinkControl).focus()
+        self.scroll_home(animate=False)
+        if isinstance(self.query_one("#shrink-image"), Static):
+            self.notify("images are off — no preview, but apply still works",
+                        title="shrink", severity="warning")
+        self._shrink_scan_worker(target)
 
-    @work(thread=True, exclusive=True, group="shrink-plan")
-    def _shrink_plan_worker(self, target: Path) -> None:
-        plan = comics.build_plan(target)
-        self.app.call_from_thread(self._shrink_planned, target, plan)
+    def _shrink_apply_layout(self) -> None:
+        """Show the wizard and hide the rest — or the reverse."""
+        on = self._shrink_open
+        self.query_one("#panel-shrink").display = on
+        self.query_one("#bars").display = not on
+        self.query_one("#shrink-row-page").display = (
+            on and self._shrink_folder)
+        if not on:
+            return
+        for panel in PANELS:
+            self.query_one(f"#panel-{panel}").display = False
+        self.query_one("#row-fname").display = False
+        self.query_one("#row-audio-info").display = False
+        self._shrink_status("")
+        self.query_one("#shrink-view-btn", ActionButton).set_word(
+            "view source" if self._shrink_view == "result" else "view result")
 
-    def _shrink_planned(self, target: Path,
-                        plan: comics.ShrinkPlan) -> None:
-        if self.path != target:                 # selection moved on
-            self.job_dismiss("shrink")
+    def _shrink_status(self, status: str) -> None:
+        subject = self._shrink_subject
+        if subject is None:
             return
-        if plan.empty:
-            self.job("shrink", "shrink", "no images here", done=True)
+        title = self.query_one("#dtitle", Label)
+        title.update(f"shrink {subject.name}"
+                     + (f" · {status}" if status else ""))
+        title.display = True
+
+    def _shrink_close(self) -> None:
+        """esc: nothing is written, and focus ascends to the tree."""
+        if not self._shrink_open:
             return
-        if plan.done:
-            self.job("shrink", "shrink",
-                     "every page is already shrunk", done=True)
+        self._shrink_hide()
+        if self.path is not None:               # the pane, as it was
+            self.preview(self.path, immediate=True, force=True)
+        self.app.action_focus_tree()
+
+    def _shrink_hide(self) -> None:
+        if not self._shrink_open:
             return
-        self._shrink_plan = plan
-        self.job_dismiss("shrink")          # the preview is the answer
-        self._show_plan_preview(f"shrink {target.name}", render_shrink(plan))
+        self._shrink_open = False
+        self._shrink_gen += 1                   # in-flight work: stale
+        self._shrink_est_gen += 1
+        for timer in (self._shrink_debounce, self._shrink_est_debounce):
+            if timer is not None:
+                timer.stop()
+        self._shrink_debounce = self._shrink_est_debounce = None
+        self._shrink_source = None
+        self._shrink_output = None
+        self._shrink_apply_layout()
+
+    # the pages: listed, then measured — the first one opens the wizard
+
+    @work(thread=True, exclusive=True, group="shrink-scan")
+    def _shrink_scan_worker(self, target: Path) -> None:
+        from textual.worker import get_current_worker
+        worker = get_current_worker()
+        with fs.behind(fs.DETAILS):
+            paths = comics.pages_of(target)
+            pages: list[comics.Page] = []
+            for path in paths:
+                if worker.is_cancelled:
+                    return
+                page = comics.measure(path)
+                if page is None:
+                    continue
+                pages.append(page)
+                if len(pages) == 1:
+                    self.app.call_from_thread(self._shrink_first, target,
+                                              page, len(paths))
+        self.app.call_from_thread(self._shrink_scanned_all, target,
+                                  tuple(pages))
+
+    def _shrink_current(self, target: Path) -> bool:
+        return self._shrink_open and self._shrink_subject == target
+
+    def _shrink_first(self, target: Path, page: comics.Page,
+                      count: int) -> None:
+        if not self._shrink_current(target):
+            return
+        self._shrink_pages = (page,)
+        self._shrink_count = count
+        self._shrink_settings = page.source
+        self._shrink_refresh()
+        self._shrink_load()
+
+    def _shrink_scanned_all(self, target: Path,
+                            pages: tuple[comics.Page, ...]) -> None:
+        if not self._shrink_current(target):
+            return
+        if not pages:
+            self.notify("no readable images here", title="shrink",
+                        severity="warning")
+            self._shrink_close()
+            return
+        self._shrink_pages = pages
+        self._shrink_count = len(pages)
+        self._shrink_scanned = True
+        # every field the user has not touched rises to the book's
+        # highest value; a touched one stands (height clamped to fit)
+        start = comics.defaults(pages)
+        settings = self._shrink_settings
+        for name in ("quality", "chroma", "height"):
+            if name not in self._shrink_nudged:
+                settings = replace(settings, **{name: getattr(start, name)})
+        settings = replace(settings, height=min(settings.height, start.height))
+        self._shrink_settings = settings
+        self._shrink_index = min(self._shrink_index, len(pages) - 1)
+        self._shrink_refresh()
+        self._shrink_schedule_estimate()
+
+    # the controls
+
+    def _shrink_tallest(self) -> int:
+        return max((p.height for p in self._shrink_pages), default=0)
+
+    def _shrink_nudge(self, control: str, direction: int,
+                      big: bool = False) -> None:
+        if not self._shrink_open or not self._shrink_pages:
+            return
+        if control in ("quality", "height", "chroma"):
+            step = {"quality": (comics.QUALITY_STEP, comics.QUALITY_BIG_STEP),
+                    "height": (comics.HEIGHT_STEP, comics.HEIGHT_BIG_STEP),
+                    "chroma": (1, 1)}[control][1 if big else 0]
+            before = self._shrink_settings
+            self._shrink_settings = before.nudged(control, direction * step,
+                                                  self._shrink_tallest())
+            if self._shrink_settings == before:
+                return
+            self._shrink_nudged.add(control)
+            if self._shrink_view == "source":   # a change shows its result
+                self._shrink_view = "result"
+                self._shrink_apply_layout()
+            self._shrink_refresh()
+            self._shrink_schedule()
+            self._shrink_schedule_estimate()
+            return
+        if control == "page":
+            count = len(self._shrink_pages)
+            at = min(count - 1, max(0, self._shrink_index
+                                    + direction * (10 if big else 1)))
+            if at == self._shrink_index:
+                return
+            self._shrink_index = at
+            self._shrink_source = None
+            self._shrink_refresh()
+            self._shrink_load()
+            return
+        options = SHRINK_ZOOMS if control == "zoom" else SHRINK_POSITIONS
+        current = (self._shrink_zoom if control == "zoom"
+                   else self._shrink_position)
+        at = min(len(options) - 1,
+                 max(0, options.index(current) + direction))
+        if options[at] == current:
+            return
+        setattr(self, f"_shrink_{control}", options[at])
+        self._shrink_refresh()
+        self._shrink_schedule()
+
+    def _shrink_refresh(self) -> None:
+        """Repaint every row from the state."""
+        settings = self._shrink_settings
+        pages = self._shrink_pages
+        quality = f"◂ {settings.quality} ▸"
+        lower = [p.quality for p in pages if p.quality < settings.quality]
+        if lower:
+            # above the source buys bytes, not detail (2026-12-02): those
+            # pages stay where they are, and the row says so
+            quality += (f"  [$muted]▲ above source (q{min(lower)}) — "
+                        f"capped there[/]")
+        values = {
+            "quality": quality if pages else "…",
+            "chroma": f"◂ {settings.chroma} ▸" if pages else "…",
+            "height": f"◂ {settings.height} px ▸" if pages else "…",
+            "zoom": f"◂ {self._shrink_zoom} ▸",
+            "position": f"◂ {self._shrink_position} ▸",
+        }
+        if pages:
+            page = pages[min(self._shrink_index, len(pages) - 1)]
+            total = len(pages) if self._shrink_scanned else self._shrink_count
+            values["page"] = (f"◂ {self._shrink_index + 1} of {total} ▸  "
+                              f"[$muted]{_mk(page.path.name)}[/]")
+        else:
+            values["page"] = "…"
+        for name, value in values.items():
+            self.query_one(f"#shrink-{name}", ShrinkControl).update(
+                Content.from_markup(value))
+        source = comics.describe(pages) if pages else ""
+        if pages and not self._shrink_scanned:
+            source += "  [$muted]reading pages…[/]"
+        self.query_one("#shrink-source", Static).update(
+            Content.from_markup(source or "[$muted]reading pages…[/]"))
+        self.query_one("#shrink-size", Static).update(
+            Content.from_markup(self._shrink_size_text()))
+
+    def _shrink_size_text(self) -> str:
+        """``current → new`` for the whole SELECTION — the folder's
+        weight, not one page's."""
+        if not self._shrink_scanned:
+            return "[$muted]reading pages…[/]"
+        pages = self._shrink_pages
+        before = sum(p.before for p in pages)
+        settings = self._shrink_settings
+        if not any(comics.touches(p, settings) for p in pages):
+            return (f"{human_size(before)} → {human_size(before)}  "
+                    "[$muted](unchanged)[/]")
+        found = self._shrink_estimate
+        if found is None:
+            return f"{human_size(before)} → [$muted]measuring…[/]"
+        change = found.after / found.before - 1 if found.before else 0.0
+        sign = "−" if change < 0 else "+"
+        about = "" if found.exact else "~"
+        note = f"{sign}{abs(change):.0%}"
+        if len(pages) > 1:
+            note += f", {found.changed} of {found.pages} pages change"
+            if not found.exact:
+                note += f", estimated from {found.sampled}"
+        return (f"{human_size(found.before)} → "
+                f"[bold]{about}{human_size(found.after)}[/]  "
+                f"[$muted]({note})[/]")
+
+    # the size estimate: a few pages encoded, in a worker, after the
+    # keys let go
+
+    def _shrink_schedule_estimate(self) -> None:
+        self._shrink_estimate = None
+        self._shrink_est_gen += 1
+        self.query_one("#shrink-size", Static).update(
+            Content.from_markup(self._shrink_size_text()))
+        if self._shrink_est_debounce is not None:
+            self._shrink_est_debounce.stop()
+        self._shrink_est_debounce = self.set_timer(
+            DEBOUNCE_SECONDS * 2, self._shrink_run_estimate)
+
+    def _shrink_run_estimate(self) -> None:
+        self._shrink_est_debounce = None
+        if not self._shrink_open or not self._shrink_scanned:
+            return
+        self._shrink_estimate_worker(self._shrink_est_gen,
+                                     self._shrink_pages,
+                                     self._shrink_settings)
+
+    @work(thread=True, exclusive=True, group="shrink-estimate")
+    def _shrink_estimate_worker(self, gen: int, pages, settings) -> None:
+        from textual.worker import get_current_worker
+        worker = get_current_worker()
+        try:
+            with fs.behind(fs.DETAILS):
+                found = comics.estimate(
+                    pages, settings,
+                    cancelled=lambda: (worker.is_cancelled
+                                       or gen != self._shrink_est_gen))
+        except Exception:
+            return
+        if found is not None:
+            self.app.call_from_thread(self._shrink_estimated, gen, found)
+
+    def _shrink_estimated(self, gen: int, found: comics.Estimate) -> None:
+        if gen != self._shrink_est_gen or not self._shrink_open:
+            return
+        self._shrink_estimate = found
+        self.query_one("#shrink-size", Static).update(
+            Content.from_markup(self._shrink_size_text()))
+
+    # the preview: the page decoded once, encoded per settings change,
+    # cropped per zoom/position change
+
+    def _shrink_page(self) -> comics.Page | None:
+        pages = self._shrink_pages
+        return pages[self._shrink_index] if pages else None
+
+    def _shrink_load(self) -> None:
+        page = self._shrink_page()
+        if page is None:
+            return
+        self._shrink_status("loading…")
+        self._shrink_load_worker(self._shrink_subject, page)
+
+    @work(thread=True, exclusive=True, group="shrink-load")
+    def _shrink_load_worker(self, target: Path, page: comics.Page) -> None:
+        # a whole-page decode, possibly off the NAS: never on the loop
+        try:
+            source, _ = images.decode(page.path.read_bytes())
+            source.load()
+        except Exception as error:
+            self.app.call_from_thread(
+                self.notify, str(error), title="shrink", severity="error")
+            return
+        self.app.call_from_thread(self._shrink_loaded, target, page, source)
+
+    def _shrink_loaded(self, target: Path, page: comics.Page,
+                       source) -> None:
+        if not self._shrink_current(target) or self._shrink_page() != page:
+            return
+        self._shrink_source = source
+        self._shrink_output = None
+        self._shrink_status("")
+        self.call_after_refresh(self._shrink_render)
+
+    def _shrink_schedule(self) -> None:
+        """Debounced like Image Trace: holding a key re-encodes once,
+        when it lets go."""
+        if self._shrink_debounce is not None:
+            self._shrink_debounce.stop()
+        self._shrink_debounce = self.set_timer(DEBOUNCE_SECONDS,
+                                               self._shrink_render)
+
+    def _shrink_render(self) -> None:
+        self._shrink_debounce = None
+        page = self._shrink_page()
+        if not self._shrink_open or self._shrink_source is None or page is None:
+            return
+        picture = self.query_one("#shrink-image")
+        if isinstance(picture, Static):         # images off: numbers only
+            return
+        picture.display = True
+        box = self._trace_box(picture)          # same measurement as trace
+        if box is None:
+            return
+        columns, rows = box
+        cell = images.cell_pixels()
+        self._shrink_gen += 1
+        if self._shrink_view == "result" and comics.touches(
+                page, self._shrink_settings):
+            self._shrink_status("encoding…")
+        self._shrink_preview_worker(
+            self._shrink_gen, page, self._shrink_source,
+            self._shrink_settings, self._shrink_view, self._shrink_zoom,
+            self._shrink_position, (columns * cell[0], rows * cell[1]),
+            cell, box, self._shrink_output)
+
+    @work(thread=True, exclusive=True, group="shrink-preview")
+    def _shrink_preview_worker(self, gen: int, page: comics.Page, source,
+                               settings: comics.Settings, view: str,
+                               zoom: str, position: str,
+                               room: tuple[int, int], cell: tuple[int, int],
+                               box: tuple[int, int], cached) -> None:
+        # a full-page encode is ~0.5–1s: always a worker, and a newer
+        # render makes this one's result stale (the gen check)
+        output = cached
+        try:
+            from PIL import Image
+            if view == "source" or not comics.touches(page, settings):
+                picture = source
+            else:
+                target = comics.effective(page, settings)
+                key = (page.path, target)
+                if cached is not None and cached[0] == key:
+                    picture = cached[1]
+                else:
+                    picture = Image.open(io.BytesIO(
+                        comics.encode(source, target)))
+                    picture.load()
+                    output = (key, picture)
+            if picture.mode not in ("RGB", "RGBA", "L", "LA"):
+                picture = picture.convert("RGB")
+            shown = zoomed(picture, source.size, zoom, position, room)
+        except Exception as error:
+            self.app.call_from_thread(self._shrink_preview_failed, gen, error)
+            return
+        cells = (max(1, min(box[0], round(shown.width / cell[0]))),
+                 max(1, min(box[1], round(shown.height / cell[1]))))
+        self.app.call_from_thread(self._shrink_previewed, gen, shown, cells,
+                                  output)
+
+    def _shrink_previewed(self, gen: int, shown, cells: tuple[int, int],
+                          output) -> None:
+        if gen != self._shrink_gen or not self._shrink_open:
+            return
+        self._shrink_output = output
+        picture = self.query_one("#shrink-image")
+        picture.styles.width, picture.styles.height = cells
+        picture.image = shown
+        picture.display = True
+        page = self._shrink_page()
+        unchanged = (page is not None and self._shrink_view == "result"
+                     and not comics.touches(page, self._shrink_settings))
+        self._shrink_status("source" if self._shrink_view == "source"
+                            else "this page is unchanged" if unchanged
+                            else "")
+
+    def _shrink_preview_failed(self, gen: int, error: Exception) -> None:
+        if gen != self._shrink_gen or not self._shrink_open:
+            return
+        self._shrink_status("")
+        self.notify(str(error), title="shrink", severity="error")
+
+    def action_shrink_view(self) -> None:
+        """Flip between the page as it is and as it will be — at 100%,
+        that is the flip test SSIMULACRA2's scale is defined by."""
+        if not self._shrink_open:
+            return
+        self._shrink_view = ("source" if self._shrink_view == "result"
+                             else "result")
+        self._shrink_apply_layout()
+        self._shrink_render()
+
+    # apply: in place, behind the one toast
+
+    def action_shrink_apply(self) -> None:
+        if not self._shrink_open or self._shrink_subject is None:
+            return
+        if not self._shrink_scanned:
+            self.notify("still reading the pages", title="shrink",
+                        severity="warning")
+            return
+        pages, settings = self._shrink_pages, self._shrink_settings
+        if not any(comics.touches(p, settings) for p in pages):
+            self.notify("nothing to change — every page already matches",
+                        title="shrink", severity="warning")
+            return
+        subject = self._shrink_subject
+        root = subject if self._shrink_folder else subject.parent
+        self._shrink_close()
+        self.job("shrink", "shrink", "re-encoding…")
+        self._shrink_exec_worker(root, pages, settings)
 
     @work(thread=True, exclusive=True, group="shrink-exec")
-    def _shrink_exec_worker(self, plan: comics.ShrinkPlan) -> None:
+    def _shrink_exec_worker(self, root: Path, pages,
+                            settings: comics.Settings) -> None:
         done = kept = failed = 0
         before = after = 0
-        total = len(plan.pages)
-        for event in comics.apply(plan):
+        total = len(pages)
+        for event in comics.apply(pages, settings):
             if isinstance(event, comics.Shrunk):
                 done += 1
                 before += event.before
@@ -4133,16 +4661,16 @@ class DetailsView(VerticalScroll, can_focus=True):
                  f"{human_size(saved)} saved" if saved >= 0
                  else f"{human_size(-saved)} larger"]
         if kept:
-            parts.append(f"{kept} already shrunk")
+            parts.append(f"{kept} unchanged")
         if failed:
             parts.append(f"{failed} failed")
         self.app.call_from_thread(self.job, "shrink", "shrink",
                                   " · ".join(parts), done=True)
-        self.app.call_from_thread(self._shrink_done, plan)
+        self.app.call_from_thread(self._shrink_done, root)
 
-    def _shrink_done(self, plan: comics.ShrinkPlan) -> None:
-        adapters.forget(plan.root)
-        self.post_message(self.FolderChanged(plan.root))
+    def _shrink_done(self, root: Path) -> None:
+        adapters.forget(root)
+        self.post_message(self.FolderChanged(root))
         if self.path is not None:
             self.preview(self.path, immediate=True, force=True)
 

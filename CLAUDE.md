@@ -528,16 +528,19 @@ Test-driven, calibrated by layer — this replaces Nick-as-only-QA:
    tree-first two-step flow on narrow screens.
 
 Session 22 also added the two features that are not chrome at all.
-**comics.py** shrinks a book of page images IN PLACE behind a plan
-preview — the fifth plan-shaped action, and the only one that rewrites
-the files it names rather than moving them, which is why the preview is
-the whole confirmation. Measured on Nick's own books: 824 MB → 164 MB
-with every page still 3000 px tall, because the weight was never the
-drawing (every page 4:4:4 at q95–100, and the two Cyberpunk books
-scanned at ~24 megapixels). Two rules in there are load-bearing: HEIGHT
-is the cap, not the long edge (a double-page spread is as tall as a page
-and twice as wide, so capping its long edge blurs each half), and a page
-within 5% of the cap is re-encoded but never resampled. Output is JPEG
+**comics.py** shrinks a book of page images IN PLACE. It began as the
+fifth plan-shaped action (q85 / 4:2:0 / a 3000 px cap, chosen for the
+user) and became a STEPPER WIZARD on 2026-12-19, Image Trace's shape:
+quality, chroma and height start at the source (quality read back from
+the quantization tables, `comics.estimate_quality`), the size row
+estimates the whole selection, the preview shows the page as it will
+come out, and ^a applies — because measured with SSIMULACRA2, which of
+quality and chroma matters more swings by book, so no one rule fits.
+Two rules in there are load-bearing: no page is encoded above its own
+source (`comics.effective` — a re-encode above the source only adds
+bytes), and HEIGHT is the cap, not the long edge (a double-page spread is
+as tall as a page and twice as wide, so capping its long edge blurs each
+half). Output is JPEG
 whatever went in — Synology's DS File is how Nick reads these, and WebP
 across Synology's iOS apps is unreliable. **Crop** is the fifth wizard
 div (`imageops.crop`): a ratio row over four edge steppers, the picture

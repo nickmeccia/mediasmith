@@ -1,84 +1,107 @@
-"""Shrink a comic to reading size.
+"""Shrink a comic to reading size — with the user choosing how.
 
 Nick's problem, with his own files as the evidence (2026-10-31): a
-single issue has gone from 30–60 MB to 150–280 MB. Measured across the
-four worst in ~/Documents/Comics, the weight is in two places and
-neither of them is the drawing:
+single issue has gone from 30–60 MB to 150–280 MB, and the weight is in
+the encoder settings (4:4:4 at q95–100) and in oversampled scans
+(~3975 × 6113, a 600 DPI print scan), never in the drawing.
 
-- **Encoder settings.** Every page is 4:4:4 chroma and quality 95–100 —
-  one book's luma quantization table is all ones, which is quality 100.
-  Re-encoding at q85 / 4:2:0 / progressive, at the SAME pixel size,
-  took a 6.3 MB page to 1.4 MB.
-- **Oversampling.** The two Cyberpunk books are ~3975 × 6113, about
-  24 megapixels a page — a 600 DPI print scan. No iPad can show it.
+**Three choices, made by the user** (Nick, 2026-12-19). The first
+version made all three itself — q85, 4:2:0, a 3000 px cap — and Nick
+could not say what the tool did, because one rule is not optimal for
+every book: measured with SSIMULACRA2 on his pages (2026-12-07), q85 →
+q90 and 4:2:0 → 4:4:4 are each worth ~4 points on average, but which
+one matters more swings by book (a colourful cover wants the chroma; a
+q92 source wants the quality). So the action is now Image Trace's
+shape: quality, chroma and height are steppers, the pane previews the
+result, and apply writes it. This module is the engine under them.
 
-Sizing follows from the device. A 2019 iPad Pro is 2732 × 2048 (12.9")
-or 2388 × 1668 (11"); the 2024 13" is 2752 × 2064, and that is the
-tallest panel Apple has shipped. A comic page is taller and narrower
-than the screen, so reading height is what binds, and a page 3000 px
-tall covers every one of them with room left to zoom.
+**Every field starts at the source.** Quality is read back from the
+JPEG's quantization tables (``estimate_quality``), chroma from its
+sampling factors, height from its pixels; anything unreadable starts at
+the top of its range (100, 4:4:4, the page's own height). Over a book,
+each field starts at the HIGHEST value any page has, so the first state
+is "change nothing", and the size row says so.
+
+**No page is pushed above its own source.** A page is encoded at
+``effective`` settings: the chosen quality, chroma and height, each
+capped at what that page already is. Re-encoding a q92 page at q95
+spends bytes reproducing q92's artifacts — Black Tower grew 8% that way
+(2026-12-02) — and upsampling chroma or pixels adds nothing either. A
+page whose effective settings equal its source is left untouched, which
+is also why shrinking twice at the same settings is a no-op: this
+encoder's output reads back as exactly the quality it was written at.
 
 **Height is the cap, not the long edge.** A double-page spread is as
-tall as a single page and twice as wide (3975 × 3056 in Nick's files);
-capping its long edge would shrink its height below a single page's and
-make each half blurrier than the pages around it. Capping height leaves
-a spread alone and halves a 6113 px page.
+tall as a single page and twice as wide; capping its long edge would
+blur each half below the pages around it.
 
 Output is JPEG whatever went in: Synology's DS File is how Nick reads
 these off the NAS, and WebP support across Synology's iOS apps is
 unreliable and undocumented (checked 2026-10-31).
-
-**One book, one encoding.** Every page comes out as a JPEG at the same
-quality and the same height cap, even a page that grows in the process
-(Nick, 2026-11-10): a WebP book that keeps the pages that were already
-small comes back half WebP, half JPEG, at two heights, which is messier
-than what went in. The only page left alone is one that ALREADY matches
-the output — a JPEG with this encoder's quantization tables, 4:2:0, no
-taller than the cap — so shrinking a book twice does not re-encode it
-twice.
 """
 
 from __future__ import annotations
 
+import io
 import os
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import fs
 
-__all__ = ["HEIGHT", "QUALITY", "SUFFIXES", "Page", "ShrinkPlan",
-           "Shrunk", "Kept", "Failed", "probe", "iter_pages", "build_plan",
-           "apply"]
+__all__ = ["CHROMAS", "SUFFIXES", "Settings", "Page", "Estimate",
+           "Shrunk", "Kept", "Failed", "probe", "iter_pages", "pages_of",
+           "measure", "defaults", "effective", "touches", "sample_indices",
+           "encode", "estimate", "describe", "apply", "estimate_quality"]
 
-HEIGHT = 3000
-"""Default height cap, in pixels. Above every iPad Apple has shipped
-(2752 is the tallest) with room to zoom into."""
+CHROMAS = ("4:2:0", "4:2:2", "4:4:4")
+"""Chroma subsampling, least colour resolution first — the stepper's
+order, and the order ``effective`` caps along."""
 
-QUALITY = 85
-"""Default JPEG quality. At the same pixel size this alone is a 4–5×
-saving over the q95–100 these files arrive at; below ~80 the flat
-colour areas comics are full of start to band."""
+_SUBSAMPLING = {"4:4:4": 0, "4:2:2": 1, "4:2:0": 2}     # Pillow's codes
+_FROM_SAMPLING = {code: name for name, code in _SUBSAMPLING.items()}
 
-SUBSAMPLING = 2         # 4:2:0 — half the chroma, invisible on line art
+QUALITY_MIN = 10
+QUALITY_STEP, QUALITY_BIG_STEP = 1, 5
+"""⇧←→ moves five: 85, 90 and 95 are the stops worth comparing."""
+
+HEIGHT_MIN = 500
+HEIGHT_STEP, HEIGHT_BIG_STEP = 10, 100
 
 SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
 
-SAMPLE = 3
-"""Pages encoded to estimate a folder. The preview says how many."""
-
-TOLERANCE = 1.05
-"""How far OVER the cap a page may be and still be left at its own size.
-
-A 3056 px page resampled to 3000 loses sharpness to save almost
-nothing — 2% of the pixels. The cap is what a page may not greatly
-exceed, not a size every page must be made exactly."""
+SAMPLE_STORY_PAGE = 21
+"""The third sample page's index: the last story page of a standard
+22-page issue. The back of a book is ads and letters pages, which say
+nothing about what the drawing costs (Nick, 2026-12-19)."""
+SAMPLE_TAIL = 5
+"""…or, in a book shorter than that, this many pages from the end."""
 
 
-def would_resize(height: int, cap: int = HEIGHT) -> bool:
-    """Whether a page this tall is worth resampling at all."""
-    return height > cap * TOLERANCE
+@dataclass(frozen=True)
+class Settings:
+    """What a page is, or what it will be made into."""
+    quality: int = 100
+    chroma: str = "4:4:4"
+    height: int = 0
+
+    def nudged(self, name: str, steps: int, tallest: int) -> Settings:
+        """One arrow press: quality and height move ``steps`` (clamped;
+        height never above ``tallest``), chroma steps through CHROMAS
+        without wrapping — it is a scale, not a menu."""
+        if name == "quality":
+            value = min(100, max(QUALITY_MIN, self.quality + steps))
+            return replace(self, quality=value)
+        if name == "height":
+            floor = min(HEIGHT_MIN, tallest)
+            return replace(self, height=min(tallest,
+                                            max(floor, self.height + steps)))
+        if name == "chroma":
+            at = CHROMAS.index(self.chroma) + (1 if steps > 0 else -1)
+            return replace(self, chroma=CHROMAS[min(len(CHROMAS) - 1,
+                                                    max(0, at))])
+        raise KeyError(name)
 
 
 @dataclass(frozen=True)
@@ -87,74 +110,31 @@ class Page:
     before: int                     # bytes on disk
     width: int
     height: int
-    encoded: bool = False           # already a JPEG at this module's settings
+    quality: int = 100              # read from its tables; 100 if not JPEG
+    chroma: str | None = "4:4:4"    # None: greyscale, there is no chroma
+    jpeg: bool = False
 
     @property
-    def after_size(self) -> tuple[int, int]:
-        """What this page becomes at the plan's cap (set by build_plan)."""
-        return self.width, self.height
+    def source(self) -> Settings:
+        return Settings(self.quality, self.chroma or "4:4:4", self.height)
 
 
 @dataclass(frozen=True)
-class ShrinkPlan:
-    """What shrinking this selection would do, and roughly what it saves.
-
-    The estimate is honest about being one: encoding every page twice —
-    once to preview, once to keep — would double the slowest part of the
-    job, so a few pages are encoded and the ratio is carried across the
-    rest. ``sampled`` says how many.
-    """
-    root: Path
-    pages: tuple[Page, ...]
-    height: int = HEIGHT
-    quality: int = QUALITY
-    sampled: int = 0
-    sample_before: int = 0
-    sample_after: int = 0
+class Estimate:
+    """What the selection would weigh after. ``sampled`` pages were
+    encoded and their ratio carried across the rest of the CHANGED pages
+    — encoding every page twice, once to preview and once to keep, would
+    double the slowest part of the job. Untouched pages count as they
+    are."""
+    before: int
+    after: int
+    sampled: int
+    changed: int                    # pages the settings would rewrite
+    pages: int
 
     @property
-    def empty(self) -> bool:
-        return not self.pages
-
-    @property
-    def before_total(self) -> int:
-        return sum(page.before for page in self.pages)
-
-    @property
-    def ratio(self) -> float:
-        """Measured on the sample: what fraction of the bytes survive."""
-        if not self.sample_before:
-            return 1.0
-        return self.sample_after / self.sample_before
-
-    @property
-    def after_total(self) -> int:
-        return round(self.before_total * self.ratio)
-
-    @property
-    def saved(self) -> int:
-        return max(0, self.before_total - self.after_total)
-
-    @property
-    def tallest(self) -> int:
-        return max((page.height for page in self.pages), default=0)
-
-    @property
-    def resizes(self) -> bool:
-        """Whether any page is far enough over the cap to resample. The
-        call is made for the whole book: once one page is resampled,
-        every page over the cap is, so no two come out at different
-        heights."""
-        return would_resize(self.tallest, self.height)
-
-    def settled(self, page: Page) -> bool:
-        """Whether ``page`` already is what shrinking would make it."""
-        return page.encoded and (not self.resizes or page.height <= self.height)
-
-    @property
-    def done(self) -> bool:
-        """Every page already matches: there is nothing to do."""
-        return all(self.settled(page) for page in self.pages)
+    def exact(self) -> bool:
+        return self.sampled >= self.changed
 
 
 @dataclass(frozen=True)
@@ -166,7 +146,7 @@ class Shrunk:
 
 @dataclass(frozen=True)
 class Kept:
-    """A page left alone: it already matches the output."""
+    """A page left alone: the settings change nothing about it."""
     path: Path
     before: int
 
@@ -187,6 +167,13 @@ def iter_pages(root: Path) -> Iterator[Path]:
     for name in sorted(e.name for e in entries if not e.is_dir):
         if Path(name).suffix.lower() in SUFFIXES:
             yield root / name
+
+
+def pages_of(target: Path) -> list[Path]:
+    """A folder's pages, or a single image as a book of one."""
+    if target.is_dir():
+        return list(iter_pages(target))
+    return [target] if target.suffix.lower() in SUFFIXES else []
 
 
 OTHER_MEDIA = {".mp3", ".flac", ".m4a", ".opus", ".wav", ".aac", ".ogg",
@@ -219,124 +206,213 @@ def probe(root: Path) -> bool:
     return images >= 3
 
 
-@lru_cache(maxsize=None)
-def _tables(quality: int) -> tuple:
-    """The quantization tables this module writes at ``quality``."""
-    import io
-    from PIL import Image
-    with Image.open(io.BytesIO(_encode(Image.new("RGB", (16, 16)),
-                                       quality))) as image:
-        return _quantization(image)
+# -- reading a page's settings back out of its header ---------------------------
+
+_LUMA = (16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+         14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+         18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+         49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99)
+_CHROMA = (17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+           24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+           *([99] * 32))
+"""The JPEG standard's example tables (Annex K), in natural order — what
+libjpeg, and so Pillow, scales by quality."""
 
 
-def _quantization(image) -> tuple:
-    return tuple((key, tuple(table))
-                 for key, table in sorted(image.quantization.items()))
+def _scaled(base: tuple, quality: int) -> tuple:
+    """libjpeg's jpeg_quality_scaling, clamped to baseline's 1–255."""
+    scale = 5000 // quality if quality < 50 else 200 - quality * 2
+    return tuple(min(255, max(1, (value * scale + 50) // 100))
+                 for value in base)
 
 
-def _encoded(image, quality: int) -> bool:
-    """Whether an open image is a JPEG this module wrote at ``quality``:
-    the same tables and 4:2:0. Read from the header — no decode."""
-    from PIL import JpegImagePlugin
-    if image.format != "JPEG" or image.mode not in ("RGB", "L"):
-        return False
-    if image.mode == "RGB" and JpegImagePlugin.get_sampling(image) != SUBSAMPLING:
-        return False
-    return _quantization(image) == _tables(quality)
+_STANDARD = {q: (_scaled(_LUMA, q), _scaled(_CHROMA, q))
+             for q in range(1, 101)}
 
 
-def _measure(path: Path, quality: int = QUALITY) -> Page | None:
-    from PIL import Image
+def estimate_quality(tables: dict) -> int:
+    """The libjpeg quality whose tables are closest to ``tables`` (Pillow's
+    ``image.quantization``). Exact for anything libjpeg-family wrote — a
+    Pillow page reads back as the number it was saved at — and the
+    nearest standard step for an encoder with its own tables (Animal
+    Castle's reads as ~q90). Ties go to the higher quality."""
+    luma = tuple(tables.get(0, ()))
+    chroma = tuple(tables.get(1, ()))
+    if len(luma) != 64:
+        return 100
+    best, best_cost = 100, None
+    for quality in range(100, 0, -1):
+        std_luma, std_chroma = _STANDARD[quality]
+        cost = sum(abs(a - b) for a, b in zip(luma, std_luma))
+        if len(chroma) == 64:
+            cost += sum(abs(a - b) for a, b in zip(chroma, std_chroma))
+        if best_cost is None or cost < best_cost:
+            best, best_cost = quality, cost
+    return best
+
+
+def measure(path: Path) -> Page | None:
+    """A page's size and settings, from its header — no decode."""
+    from PIL import Image, JpegImagePlugin
     try:
+        before = path.stat().st_size
         with Image.open(path) as image:
             width, height = image.size
-            encoded = _encoded(image, quality)
-        return Page(path=path, before=path.stat().st_size,
-                    width=width, height=height, encoded=encoded)
+            if image.format != "JPEG":
+                chroma = None if image.mode in ("L", "LA", "1") else "4:4:4"
+                return Page(path, before, width, height, chroma=chroma)
+            quality = estimate_quality(image.quantization)
+            if image.mode == "L":
+                chroma = None
+            else:
+                chroma = _FROM_SAMPLING.get(
+                    JpegImagePlugin.get_sampling(image), "4:4:4")
+            return Page(path, before, width, height, quality, chroma, True)
     except Exception:
         return None
 
 
-def _encode(image, quality: int) -> bytes:
-    import io
-    buffer = io.BytesIO()
+def defaults(pages) -> Settings:
+    """Where the steppers start: each field at the highest value any page
+    has, so the first state changes nothing."""
+    pages = list(pages)
+    if not pages:
+        return Settings()
+    chromas = [p.chroma for p in pages if p.chroma is not None]
+    return Settings(
+        quality=max(p.quality for p in pages),
+        chroma=(max(chromas, key=CHROMAS.index) if chromas else "4:4:4"),
+        height=max(p.height for p in pages))
+
+
+def effective(page: Page, settings: Settings) -> Settings:
+    """What ``page`` would actually be encoded at: each choice capped at
+    the page's own source (the module docstring says why)."""
+    chroma = settings.chroma
+    if page.chroma is not None:
+        chroma = CHROMAS[min(CHROMAS.index(settings.chroma),
+                             CHROMAS.index(page.chroma))]
+    return Settings(quality=min(settings.quality, page.quality),
+                    chroma=chroma,
+                    height=min(settings.height or page.height, page.height))
+
+
+def touches(page: Page, settings: Settings) -> bool:
+    """Whether ``settings`` would rewrite ``page`` at all."""
+    target = effective(page, settings)
+    if target.quality != page.quality or target.height != page.height:
+        return True
+    return page.chroma is not None and target.chroma != page.chroma
+
+
+def sample_indices(count: int) -> list[int]:
+    """The pages encoded to estimate a book: the first, the middle, and
+    the last story page — never the ads at the back."""
+    if count <= 0:
+        return []
+    story = max(0, min(SAMPLE_STORY_PAGE, count - 1 - SAMPLE_TAIL))
+    return sorted({0, count // 2, story})
+
+
+# -- encoding -------------------------------------------------------------------
+
+def encode(image, settings: Settings) -> bytes:
+    """``image`` (a loaded PIL image) as this module's JPEG at
+    ``settings``. Never upscales."""
+    from PIL import Image
+    if settings.height and image.height > settings.height:
+        width = max(1, round(image.width * settings.height / image.height))
+        image = image.resize((width, settings.height), Image.LANCZOS)
     if image.mode not in ("RGB", "L"):
         image = image.convert("RGB")
-    image.save(buffer, "JPEG", quality=quality, subsampling=SUBSAMPLING,
-               optimize=True, progressive=True)
+    options = {"quality": settings.quality, "optimize": True,
+               "progressive": True}
+    if image.mode == "RGB":
+        options["subsampling"] = _SUBSAMPLING[settings.chroma]
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", **options)
     return buffer.getvalue()
 
 
-def _shrunk_bytes(path: Path, height: int, quality: int,
-                  resize: bool = True) -> bytes:
-    """The page as it would be written: capped at ``height`` when the
-    book is being resized at all. Never upscales."""
+def _page_bytes(page: Page, settings: Settings) -> bytes:
     from PIL import Image
-    with Image.open(path) as image:
+    with Image.open(page.path) as image:
         image.load()
-        if resize and image.height > height:
-            width = max(1, round(image.width * height / image.height))
-            image = image.resize((width, height), Image.LANCZOS)
-        return _encode(image, quality)
+        return encode(image, effective(page, settings))
 
 
-def build_plan(paths, height: int = HEIGHT, quality: int = QUALITY,
-               sample: int = SAMPLE) -> ShrinkPlan:
-    """Plan a shrink of ``paths`` (a folder, or the images themselves).
+def estimate(pages, settings: Settings,
+             cancelled: Callable[[], bool] = lambda: False) -> Estimate | None:
+    """Encode the sample pages at ``settings`` and carry their ratio
+    across the rest. Thread-only. None when ``cancelled`` says to stop."""
+    pages = list(pages)
+    before = sum(p.before for p in pages)
+    changed = [p for p in pages if touches(p, settings)]
+    kept = before - sum(p.before for p in changed)
+    if not changed:
+        return Estimate(before, before, 0, 0, len(pages))
+    picks = [pages[i] for i in sample_indices(len(pages))
+             if touches(pages[i], settings)]
+    if not picks:                       # every sample page is untouched
+        picks = [changed[0]]
+    sample_before = sample_after = 0
+    for page in picks:
+        if cancelled():
+            return None
+        try:
+            size = len(_page_bytes(page, settings))
+        except Exception:
+            continue
+        sample_before += page.before
+        sample_after += size            # a page may grow
+    if not sample_before:
+        return Estimate(before, before, 0, len(changed), len(pages))
+    ratio = sample_after / sample_before
+    after = kept + round(sum(p.before for p in changed) * ratio)
+    return Estimate(before, after, len(picks), len(changed), len(pages))
 
-    Thread-only: it reads every page's header and encodes a few of them.
-    """
-    paths = [Path(p) for p in (paths if isinstance(paths, (list, tuple))
-                               else [paths])]
-    root = paths[0] if len(paths) == 1 and paths[0].is_dir() else (
-        paths[0].parent if paths else Path("."))
-    files: list[Path] = []
-    for path in paths:
-        if path.is_dir():
-            files.extend(iter_pages(path))
-        elif path.suffix.lower() in SUFFIXES:
-            files.append(path)
-    pages = tuple(page for page in (_measure(f, quality)
-                                    for f in sorted(set(files)))
-                  if page is not None)
+
+def _span(values, fmt) -> str:
+    low, high = min(values), max(values)
+    return fmt(low) if low == high else f"{fmt(low)}–{fmt(high)}"
+
+
+def describe(pages) -> str:
+    """The source row: what the selection is now, as ranges where its
+    pages disagree — ``q92 · 4:4:4 · 1988×3057``."""
+    pages = list(pages)
     if not pages:
-        return ShrinkPlan(root=root, pages=(), height=height, quality=quality)
-
-    # the sample: first, middle and last, so a cover and an interior
-    # page both count toward the ratio
-    plan = ShrinkPlan(root=root, pages=pages, height=height,
-                      quality=quality)
-    picks = sorted({0, len(pages) // 2, len(pages) - 1})[:max(1, sample)]
-    before = after = 0
-    taken = 0
-    for index in picks:
-        page = pages[index]
-        if plan.settled(page):
-            size = page.before                  # left as it is
-        else:
-            try:
-                size = len(_shrunk_bytes(page.path, height, quality,
-                                         plan.resizes))
-            except Exception:
-                continue
-        before += page.before
-        after += size                           # a page may grow
-        taken += 1
-    return replace(plan, sampled=taken, sample_before=before,
-                   sample_after=after)
+        return ""
+    jpegs = [p for p in pages if p.jpeg]
+    parts = []
+    if jpegs:
+        parts.append(_span([p.quality for p in jpegs], lambda q: f"q{q}"))
+    if len(jpegs) < len(pages):
+        parts.append("not JPEG" if not jpegs
+                     else f"{len(pages) - len(jpegs)} not JPEG")
+    chromas = sorted({p.chroma for p in jpegs if p.chroma is not None},
+                     key=CHROMAS.index)
+    if chromas:
+        parts.append(chromas[0] if len(chromas) == 1
+                     else f"{chromas[0]}–{chromas[-1]}")
+    if len(pages) == 1:
+        parts.append(f"{pages[0].width}×{pages[0].height}")
+    else:
+        parts.append(_span([p.height for p in pages], lambda h: f"{h}")
+                     + " px tall")
+    return " · ".join(parts)
 
 
-def apply(plan: ShrinkPlan) -> Iterator[Shrunk | Kept | Failed]:
+def apply(pages, settings: Settings) -> Iterator[Shrunk | Kept | Failed]:
     """Do it, one page at a time, IN PLACE.
 
     A generator so the caller can report progress and stop; thread-only.
     Each page is written to a temporary file beside itself and renamed
     over the original, so an interrupted run leaves whole pages, never
-    half of one. Every page is rewritten, even one that grows; only a
-    page that already matches the output is left untouched.
+    half of one. A page the settings do not change is not touched.
     """
-    for page in plan.pages:
-        if plan.settled(page):
+    for page in pages:
+        if not touches(page, settings):
             yield Kept(page.path, page.before)
             continue
         target = page.path.with_suffix(".jpg")
@@ -346,8 +422,7 @@ def apply(plan: ShrinkPlan) -> Iterator[Shrunk | Kept | Failed]:
             yield Failed(page.path, f"{target.name} already exists")
             continue
         try:
-            data = _shrunk_bytes(page.path, plan.height, plan.quality,
-                                 plan.resizes)
+            data = _page_bytes(page, settings)
         except Exception as error:
             yield Failed(page.path, str(error))
             continue

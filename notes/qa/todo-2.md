@@ -1835,3 +1835,41 @@ Same session, round two — **folders listed ahead of the cursor**
 - [ ] **One listing per folder.** The tree, the details pane's counts,
       and the crawl asking for the same folder at once share one read
       instead of three.
+
+Session 2026-12-19 (Opus) — **Shrink is a stepper wizard now** (your
+note: one action making three choices was "a mathematical recipe for
+confusion"). It is Image Trace's shape: steppers, a live preview, apply.
+
+- [ ] **Three steppers, starting at the source.** quality (←→ 1, ⇧←→ 5),
+      chroma (4:2:0 / 4:2:2 / 4:4:4) and height (←→ 10 px, ⇧←→ 100 px,
+      never above the tallest page). Quality is read back from each
+      page's quantization tables — your four books read q90 (Animal
+      Castle, custom tables, nearest standard step), q92, q100 and q95.
+      Anything unreadable starts at 100 / 4:4:4 / its own height.
+- [ ] **A book starts at its highest value per field,** so the first
+      state is "change nothing" and the size row says `unchanged`. It
+      opens on the FIRST page's settings at once and reads the rest
+      behind it — on a 200-page book you never wait for the headers; a
+      field you have already touched is not overwritten when they land.
+- [ ] **No page is pushed above its own source.** A q90 page in a book
+      set to q95 stays at q90 (the quality row says `▲ above source
+      (q90) — capped there`); same for chroma, and height never
+      upscales. That is also why the 5% tolerance is gone: you choose
+      the height, so nothing snaps.
+- [ ] **size: `current → new` for the whole SELECTION** — the folder,
+      not one page. Estimated from the first page, the middle one, and
+      page 22 (the last story page of a standard issue) or 5 from the
+      end in a shorter book — never the ads at the back. A single image
+      is exact, no `~`.
+- [ ] **source row**: `q92 · 4:4:4 · 1988×3057`, or ranges where pages
+      disagree (`q90–q95 · … · 3056–3057 px tall`).
+- [ ] **The preview**: page (the selected image, or page 1 of the
+      folder; ←→ through the book, ⇧ by 10), zoom (fit / 100% / 200%),
+      position (top / middle / bottom). 100% is one SOURCE pixel per
+      screen pixel — a lowered height is scaled back up so you see the
+      softness you'd see zooming on the iPad. `^v view source` flips
+      between the page as it is and as it will be.
+- [ ] **`^a apply`** (as before) rewrites in place; esc closes and
+      writes nothing. Apply with nothing to change says so instead.
+- [ ] Decide later: the score row (SSIMULACRA2) was offered and left
+      out — you said you didn't need it.

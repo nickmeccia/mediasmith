@@ -337,6 +337,19 @@ class MediasmithApp(App):
     TraceControl:focus { text-style: reverse; }
     #trace-hint { height: auto; color: $muted; }
     #trace-bar { margin-top: 1; }
+    /* Shrink: the three settings, what they cost, how the preview is
+       looked at, then the page (its cell size is set in code —
+       DetailsView._shrink_previewed) */
+    #panel-shrink { height: auto; margin-top: 1; }
+    .shrink-row { height: 1; }
+    ShrinkControl { width: auto; }
+    ShrinkControl:focus { text-style: reverse; }
+    #shrink-look { height: auto; margin-top: 1; }
+    #shrink-hint { height: auto; margin-top: 1; color: $muted; }
+    #shrink-bar { margin-top: 1; }
+    /* a width before the first picture lands, or _trace_box measures an
+       empty widget as no room at all */
+    #shrink-image { width: 1fr; }
     #plan-preview { height: auto; margin-top: 1; }
     #plan-tree { height: auto; }
     /* the editable split-omnibus form (shares .frow/.fkey/.fval) */

@@ -32,6 +32,7 @@ from mediafactory import make_media_tree  # noqa: E402
 KEYS = ([b"\x1b[B"] * 5 + [b"\x1b[A"] * 3
         + [b"\x1b[C", b"\x1b[D", b" ", b"\t", b"\r", b"c",
            b"\x1b[1;2B", b"\x1b[1;2A",   # shift+↓/↑: selection stress
+           b"\x1b[1;2C", b"\x1b[1;2D",   # shift+→/←: a stepper's big step
            b"\x1b", b"\x1b", b"\x1f",    # esc (narrow view close), ctrl+/
            # The LETTER chords that are still PRINTED — the Contextual,
            # File and method bars (always-available-actions-3, 2026-10-26).
