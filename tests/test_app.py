@@ -1389,7 +1389,7 @@ async def test_buttons_print_their_position(media_tree):
         assert labels("actions-bar")[0].startswith(f"{CHORD_PREFIX}1 ")
         assert labels("actions-bar")[1].startswith(f"{CHORD_PREFIX}2 ")
         assert labels("contextual-bar") == []       # nothing to save yet
-        assert labels("file-bar")[:2] == ["^o Open", "^x Cut"]
+        assert labels("file-bar")[:3] == ["^o Open", "^⇧o Finder", "^x Cut"]
         assert labels("file-bar")[-1] == "^DEL Delete"
 
 
@@ -1594,8 +1594,8 @@ async def test_book_offers_conversions_minus_own_format(media_tree):
     async with app.run_test(size=(120, 40)) as pilot:
         await _goto_dune(app, pilot)
         assert _bar_names(app, "contextual-bar") == []   # nothing to save
-        assert _bar_names(app, "file-bar") == ["open", "cut", "copy",
-                                               "delete"]
+        assert _bar_names(app, "file-bar") == ["open", "finder", "cut",
+                                               "copy", "delete"]
         assert _bar_names(app, "actions-bar") == [
             "convert_mobi", "convert_azw3", "create_opf", "standardize",
             "book_cover", "extract_cover", "sort_book"]
@@ -1805,8 +1805,8 @@ async def test_audio_offers_save_and_open(media_tree):
     async with app.run_test(size=(120, 40)) as pilot:
         await _goto_first_song(app, pilot)
         assert _bar_names(app, "contextual-bar") == []   # nothing to save
-        assert _bar_names(app, "file-bar") == ["open", "cut", "copy",
-                                               "delete"]
+        assert _bar_names(app, "file-bar") == ["open", "finder", "cut",
+                                               "copy", "delete"]
         # a single audio file earns no KIND actions: its two methods
         # (import/fetch art) live on the art bar, under the art
         assert _bar_names(app, "actions-bar") == []
@@ -1940,8 +1940,8 @@ def _chord_for(app, name):
             if button.spec.name == name:
                 if button.ordinal is not None:
                     return f"ctrl+{button.ordinal}"
-                assert button.spec.key, f"{name} prints no pressable chord"
-                return f"ctrl+{button.spec.key}"
+                assert button.spec.chord, f"{name} prints no pressable chord"
+                return button.spec.chord
     raise AssertionError(f"{name} is not on show")
 
 
@@ -3244,6 +3244,47 @@ async def test_open_launches_default_app(media_tree, monkeypatch):
         assert calls == [video]
 
 
+def test_reveal_selects_files_and_opens_folders(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(details_mod.subprocess, "Popen",
+                        lambda argv, **kw: seen.append(argv))
+    a, b = tmp_path / "a.mkv", tmp_path / "b.srt"
+
+    monkeypatch.setattr(details_mod.sys, "platform", "darwin")
+    details_mod.reveal([a, b])
+    assert seen[-1] == ["open", "-R", str(a), str(b)]
+    details_mod.reveal([tmp_path], folder=True)
+    assert seen[-1] == ["open", str(tmp_path)]
+
+    seen.clear()
+    monkeypatch.setattr(details_mod.sys, "platform", "linux")
+    details_mod.reveal([a, b])          # one window for one folder
+    assert seen == [["xdg-open", str(tmp_path)]]
+
+
+async def test_finder_on_every_node_from_either_view(media_tree, monkeypatch):
+    """^⇧o Finder sits second on the File bar for files AND folders, and
+    fires from the tree as well as the pane (Nick, 2026-12-23)."""
+    calls = []
+    monkeypatch.setattr("mediasmith.details.reveal",
+                        lambda paths, folder=False: calls.append(
+                            (paths, folder)))
+    app = MediasmithApp(media_tree)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        details = app.query_one(DetailsView)
+        details.preview(media_tree / "Music", immediate=True)   # a folder
+        await settle(pilot)
+        assert _bar_names(app, "file-bar")[0] == "finder"
+        await _goto_alien(app, pilot)
+        assert _bar_names(app, "file-bar")[:2] == ["open", "finder"]
+        assert _chord_for(app, "finder") == "ctrl+shift+o"
+        await pilot.press("ctrl+shift+o")       # from the tree
+        await pilot.pause()
+        video = media_tree / "Movies" / "Alien (1979)" / "Alien.1979.mkv"
+        assert calls == [([video], False)]
+
+
 async def test_open_offered_on_every_file_kind(media_tree, monkeypatch):
     # "open" is the universal second button (Nick, 2026-08-22)
     app = MediasmithApp(media_tree)
@@ -3954,8 +3995,10 @@ async def test_folder_offers_save_only(media_tree):
     async with app.run_test(size=(120, 40)) as pilot:
         await _goto_folder(app, pilot, "Empty")
         assert _bar_names(app, "contextual-bar") == []   # nothing to save
-        # a folder has no "open": its ^o was the sort button's
-        assert _bar_names(app, "file-bar") == ["cut", "copy", "delete"]
+        # a folder has no "open": its ^o was the sort button's — but it
+        # does have Finder, which every node offers
+        assert _bar_names(app, "file-bar") == ["finder", "cut", "copy",
+                                               "delete"]
         assert _bar_names(app, "actions-bar") == []   # a bare folder: none
         await _goto_notes(app, pilot)                 # kind: other — a FILE,
         assert _bar_names(app, "file-bar")[0] == "open"      # so it opens

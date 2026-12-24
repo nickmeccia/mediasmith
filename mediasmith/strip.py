@@ -57,10 +57,10 @@ _TREE_TAIL = [
 # show (always-available-actions-3, 2026-10-26): the TREE's own commands
 # — how to move, and how to change the tree's shape. Everything that acts
 # on the FILE moved to the bars, which print their own chords and are
-# visible from here: ^o open, ^x cut, ^y copy, ^DEL delete, and every
-# kind action as ^1…^9. So the contract is still "what is printed works",
-# it is just printed in two places: the strip for the tree, the bar for
-# the file. ^/ left too — the Path Input prints its own chord.
+# visible from here: ^o open, ^⇧o finder, ^x cut, ^y copy, ^DEL delete,
+# and every kind action as ^1…^9. So the contract is still "what is
+# printed works", it is just printed in two places: the strip for the
+# tree, the bar for the file. ^/ left too — the Path Input prints its own chord.
 STATE_TREE = [
     *_NAVIGATE,
     # type-jump keeps working but leaves the strip (too hard to say

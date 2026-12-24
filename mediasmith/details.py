@@ -111,6 +111,8 @@ PANE_ACTIONS = [
     # and ^DEL keeps the shape no single char can express. Paste has no
     # button on purpose: it belongs to the destination, not to this file.
     Action("open", "Open", "o", bar=FILE),
+    # Nick, 2026-12-23: the way back out to the desktop, on every node
+    Action("finder", "Finder", "o", shift=True, bar=FILE),
     Action("cut", "Cut", "x", bar=FILE),
     # ^c is reserved (interrupt): ^y stands in — logged in notes/qa/todo-2.md
     Action("copy", "Copy", "y", bar=FILE),
@@ -834,6 +836,28 @@ def launch(path: Path) -> None:
     opener = "open" if sys.platform == "darwin" else "xdg-open"
     subprocess.Popen([opener, str(path)],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reveal(paths: list[Path], folder: bool = False) -> None:
+    """Show nodes in the file manager (the ^⇧o Finder action's seam —
+    monkeypatch this in tests). Files are revealed SELECTED in their
+    folder's window; a folder opens as its own window, because that is
+    where the next thing you do in Finder happens. ``folder`` comes from
+    the pane's kind, not a stat: this runs on the event loop (rule 4)."""
+    folders, files = (paths, []) if folder else ([], paths)
+    if sys.platform == "darwin":
+        commands = ([["open", "-R", *map(str, files)]] if files else [])
+        commands += [["open", str(p)] for p in folders]
+    elif sys.platform == "win32":
+        commands = [["explorer", f"/select,{p}"] for p in files]
+        commands += [["explorer", str(p)] for p in folders]
+    else:                   # no portable "select this file": open its folder
+        commands = [["xdg-open", str(p)]
+                    for p in dict.fromkeys([*folders,
+                                            *(f.parent for f in files)])]
+    for command in commands:
+        subprocess.Popen(command,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class ShiftControl(Static, can_focus=True):
@@ -2713,6 +2737,8 @@ class DetailsView(VerticalScroll, can_focus=True):
                 names |= {"cut", "copy", "delete"}
             if self._open_target() is not None:
                 names.add("open")               # every single file, first
+            if self.path is not None or self.paths is not None:
+                names.add("finder")             # every node, folders too
             if self.focus_inside:
                 names.add("exit")               # the way back up (todo-6)
             if self.dirty:
@@ -5351,6 +5377,23 @@ class DetailsView(VerticalScroll, can_focus=True):
             launch(path)
         except OSError as error:
             self.notify(str(error), title="open", severity="error")
+
+    def action_finder(self) -> None:
+        """Show the selection in Finder — every node, a folder and a bulk
+        selection included (Nick, 2026-12-23: the loop between Finder and
+        mediasmith)."""
+        paths = self.paths or ([self.path] if self.path is not None else [])
+        if not paths:
+            return
+        if os.environ.get(artfetch.OFFLINE_ENV):
+            self.notify("finder disabled (MEDIASMITH_OFFLINE set)",
+                        title="finder")
+            return
+        try:
+            reveal(paths, folder=self.paths is None
+                   and self.kind == kinds.FOLDER)
+        except OSError as error:
+            self.notify(str(error), title="finder", severity="error")
 
     # -- download posters: TMDB fetch into a curation folder (posters.py) ---------
 

@@ -39,6 +39,7 @@ KEYS = ([b"\x1b[B"] * 5 + [b"\x1b[A"] * 3
            # Every kind action answers to its POSITION now, below.
            b"\x13",                      # ^s: save (and a wizard's save)
            b"\x0f",                      # ^o: open
+           b"\x1b[111;6u",               # ^⇧o: Finder (kitty CSI-u only)
            b"\x18", b"\x19", b"\x16",    # ^x ^y ^v: cut, copy, paste
            b"\x01",                      # ^a: plan apply
            # ^i import album art (todo-6 ⁵) — in its kitty CSI-u spelling,

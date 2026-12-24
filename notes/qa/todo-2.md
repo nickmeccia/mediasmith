@@ -1873,3 +1873,14 @@ confusion"). It is Image Trace's shape: steppers, a live preview, apply.
       writes nothing. Apply with nothing to change says so instead.
 - [ ] Decide later: the score row (SSIMULACRA2) was offered and left
       out — you said you didn't need it.
+
+## Finder button (2026-12-23, Opus)
+
+- [ ] **`^⇧o Finder`** sits second on the File bar, after `^o Open`, on
+      EVERY node — folders and shift-range selections included. A file is
+      revealed selected in its folder's window (`open -R`); a folder opens
+      as its own window. Fires from the tree and the pane alike.
+- [ ] ctrl+shift+o needs the kitty keyboard protocol to arrive as itself
+      (Ghostty speaks it). Under tmux it most likely collapses into plain
+      ^o (Open) — check from the phone; if it does, the button is still
+      reachable by arrows and ⏎.

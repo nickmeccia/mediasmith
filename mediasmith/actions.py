@@ -89,6 +89,7 @@ class Action:
     name: str                   # dispatch name, unique within its bar
     word: str                   # the label text, e.g. "Save"
     key: str | None = None      # single char, bound as ctrl+<key>
+    shift: bool = False         # …as ctrl+shift+<key> instead
     button_id: str | None = None
     bar: str = ACTIONS          # which of the three bars it lives on
     key_label: str | None = None
@@ -99,7 +100,9 @@ class Action:
     @property
     def printed_chord(self) -> str | None:
         """What this action's button prints when it wears no number."""
-        return f"^{self.key}" if self.key else self.key_label
+        if self.key is None:
+            return self.key_label
+        return f"^⇧{self.key}" if self.shift else f"^{self.key}"
 
     def __post_init__(self) -> None:
         if self.key is not None:
@@ -109,7 +112,9 @@ class Action:
 
     @property
     def chord(self) -> str | None:
-        return None if self.key is None else f"ctrl+{self.key}"
+        if self.key is None:
+            return None
+        return f"ctrl+shift+{self.key}" if self.shift else f"ctrl+{self.key}"
 
 
 def _escape(text: str) -> str:
@@ -527,7 +532,7 @@ class ActionBar(Widget):
         # which is what puts the blank line between the groups (todo-6)
         self.display = bool(self.buttons())
         self.sync_links()
-        keys = [b.spec.key for b in self.buttons() if b.spec.key]
+        keys = [b.spec.chord for b in self.buttons() if b.spec.chord]
         assert len(keys) == len(set(keys)), \
             f"{self.id}: chord collision among visible buttons ({keys})"
         self._number_buttons()      # positions moved with the visible set
